@@ -1,0 +1,201 @@
+"""Thin client for llama-server's OpenAI-compatible API."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterator, Protocol
+
+import httpx
+
+
+@dataclass
+class Progress:
+    total: int
+    cached: int
+    processed: int
+    time_ms: float
+
+
+@dataclass
+class Timings:
+    cache_n: int = 0
+    prompt_n: int = 0
+    prompt_ms: float = 0.0
+    prompt_per_second: float = 0.0
+    predicted_n: int = 0
+    predicted_ms: float = 0.0
+    predicted_per_second: float = 0.0
+
+    @classmethod
+    def from_dict(cls, d: dict | None) -> "Timings":
+        d = d or {}
+        return cls(**{k: d.get(k, 0) or 0 for k in cls.__dataclass_fields__})
+
+    @property
+    def context_tokens(self) -> int:
+        """Tokens in context after this response (prompt incl. cache + generated)."""
+        return self.cache_n + self.prompt_n + self.predicted_n
+
+
+@dataclass
+class ChatResult:
+    content: str = ""
+    reasoning: str = ""
+    tool_calls: list[dict] = field(default_factory=list)
+    finish_reason: str | None = None
+    timings: Timings = field(default_factory=Timings)
+
+    def to_message(self) -> dict:
+        """Assistant message to append to history, byte-identical across turns.
+
+        reasoning_content is kept because the chat template re-renders it;
+        dropping it would change the prompt prefix and break the KV cache.
+        """
+        msg: dict[str, Any] = {"role": "assistant", "content": self.content}
+        if self.reasoning:
+            msg["reasoning_content"] = self.reasoning
+        if self.tool_calls:
+            msg["tool_calls"] = self.tool_calls
+        return msg
+
+
+@dataclass
+class StreamHandlers:
+    on_progress: Callable[[Progress], None] = lambda p: None
+    on_reasoning: Callable[[str], None] = lambda s: None
+    on_content: Callable[[str], None] = lambda s: None
+    on_tool_call_start: Callable[[str], None] = lambda name: None
+
+
+class ChatClient(Protocol):
+    def chat(self, messages: list[dict], tools: list[dict], *, max_tokens: int,
+             reasoning_effort: str, temperature: float, sampling: dict | None = None,
+             handlers: StreamHandlers | None = None) -> ChatResult: ...
+
+    def count_tokens(self, text: str) -> int: ...
+
+
+class ServerError(RuntimeError):
+    pass
+
+
+class LlamaClient:
+    def __init__(self, base_url: str, timeout: float = 3600.0):
+        self.base_url = base_url.rstrip("/")
+        # Long read timeout: a cold 64k prompt took ~20 min on the M4.
+        self.http = httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0))
+
+    def health(self) -> bool:
+        try:
+            return self.http.get(f"{self.base_url}/health").json().get("status") == "ok"
+        except (httpx.HTTPError, ValueError):
+            return False
+
+    def props(self) -> dict:
+        return self.http.get(f"{self.base_url}/props").json()
+
+    def count_tokens(self, text: str) -> int:
+        r = self.http.post(f"{self.base_url}/tokenize", json={"content": text})
+        r.raise_for_status()
+        return len(r.json()["tokens"])
+
+    # -- KV cache persistence (needs llama-server --slot-save-path) ----------
+
+    # Note: never probe support with a dummy restore. A failed restore clears
+    # the slot, wiping the in-memory prompt cache.
+
+    def slot_save(self, filename: str) -> int:
+        """Save slot 0's KV cache. Returns tokens saved, 0 on failure, -1 if the
+        server has no --slot-save-path."""
+        try:
+            r = self.http.post(f"{self.base_url}/slots/0?action=save", json={"filename": filename})
+            if r.status_code == 501:
+                return -1
+            return r.json().get("n_saved", 0) if r.status_code == 200 else 0
+        except (httpx.HTTPError, ValueError):
+            return 0
+
+    def slot_restore(self, filename: str) -> int:
+        """Load a saved KV cache into slot 0; returns tokens restored (0 on failure)."""
+        try:
+            r = self.http.post(f"{self.base_url}/slots/0?action=restore", json={"filename": filename})
+            return r.json().get("n_restored", 0) if r.status_code == 200 else 0
+        except (httpx.HTTPError, ValueError):
+            return 0
+
+    def chat(self, messages, tools, *, max_tokens, reasoning_effort, temperature,
+             sampling=None, handlers=None) -> ChatResult:
+        handlers = handlers or StreamHandlers()
+        body = {
+            "messages": messages,
+            "tools": tools or None,
+            "stream": True,
+            "return_progress": True,
+            "cache_prompt": True,
+            "id_slot": 0,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "chat_template_kwargs": {"reasoning_effort": reasoning_effort},
+            # Sampler params don't affect the cached prompt prefix.
+            **(sampling or {}),
+        }
+        with self.http.stream("POST", f"{self.base_url}/v1/chat/completions", json=body) as r:
+            if r.status_code != 200:
+                r.read()
+                raise ServerError(f"HTTP {r.status_code}: {r.text[:500]}")
+            return accumulate(_sse_events(r.iter_lines()), handlers)
+
+
+def _sse_events(lines: Iterator[str]) -> Iterator[dict]:
+    for line in lines:
+        if not line.startswith("data: "):
+            continue
+        data = line[6:].strip()
+        if data == "[DONE]":
+            return
+        event = json.loads(data)
+        if "error" in event:
+            raise ServerError(str(event["error"]))
+        yield event
+
+
+def accumulate(events: Iterator[dict], handlers: StreamHandlers) -> ChatResult:
+    """Fold streamed chunks into a ChatResult, firing handlers as data arrives."""
+    res = ChatResult()
+    calls: dict[int, dict] = {}
+    content, reasoning = [], []
+    for ev in events:
+        if "prompt_progress" in ev:
+            p = ev["prompt_progress"]
+            handlers.on_progress(Progress(p.get("total", 0), p.get("cache", 0),
+                                          p.get("processed", 0), p.get("time_ms", 0)))
+        if "timings" in ev:
+            res.timings = Timings.from_dict(ev["timings"])
+        for choice in ev.get("choices", []):
+            delta = choice.get("delta") or {}
+            if delta.get("reasoning_content"):
+                reasoning.append(delta["reasoning_content"])
+                handlers.on_reasoning(delta["reasoning_content"])
+            if delta.get("content"):
+                content.append(delta["content"])
+                handlers.on_content(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(tc.get("index", 0), {
+                    "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                    handlers.on_tool_call_start(slot["function"]["name"])
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+            if choice.get("finish_reason"):
+                res.finish_reason = choice["finish_reason"]
+    res.content = "".join(content)
+    res.reasoning = "".join(reasoning)
+    res.tool_calls = [calls[i] for i in sorted(calls)]
+    for i, tc in enumerate(res.tool_calls):
+        tc["id"] = tc["id"] or f"call_{i}"
+    return res

@@ -1,0 +1,58 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from argus.agent import Agent
+from argus.client import ChatResult, Timings
+from argus.config import Config
+from argus.permissions import Permissions
+
+
+def call(name: str, args: dict | str, cid: str = "c1") -> dict:
+    raw = args if isinstance(args, str) else json.dumps(args)
+    return {"id": cid, "type": "function", "function": {"name": name, "arguments": raw}}
+
+
+def reply(content: str = "", tool_calls: list | None = None, ctx: int = 100) -> ChatResult:
+    return ChatResult(content=content, tool_calls=tool_calls or [],
+                      finish_reason="tool_calls" if tool_calls else "stop",
+                      timings=Timings(cache_n=ctx - 10, prompt_n=5, predicted_n=5))
+
+
+class FakeClient:
+    """Replays canned ChatResults and records what was sent."""
+
+    def __init__(self, responses: list[ChatResult]):
+        self.responses = list(responses)
+        self.sent: list[list[dict]] = []
+        self.tools_sent: list[list[dict]] = []
+
+    def chat(self, messages, tools, **kw):
+        self.sent.append(json.loads(json.dumps(messages)))
+        self.tools_sent.append(tools)
+        return self.responses.pop(0)
+
+    def count_tokens(self, text: str) -> int:
+        return len(text) // 4 + 1
+
+
+@pytest.fixture
+def workdir(tmp_path, monkeypatch) -> Path:
+    monkeypatch.chdir(tmp_path)
+    return tmp_path
+
+
+@pytest.fixture
+def make_agent(workdir):
+    def make(responses, answers=None, **cfg_kw):
+        cfg_kw.setdefault("shared_skill_dirs", [])
+        cfg_kw.setdefault("kv_dir", str(workdir / "kv"))
+        cfg = Config(home_dir=workdir / "home", **cfg_kw)
+        answers = list(answers or [])
+        perms = Permissions(cfg.auto_allow, lambda name, args: answers.pop(0) if answers else "n")
+        client = FakeClient(responses)
+        return Agent(cfg, client, perms), client
+    return make

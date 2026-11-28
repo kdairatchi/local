@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# argus-serve — start llama-server for Argus with the tuned flags (fits a 24 GB
+# Mac: flash-attn, q8_0 KV cache, bounded checkpoints, persistent slot saving).
+#
+#   argus-serve /path/to/model.gguf        # start on :8010
+#   ARGUS_MODEL=/path/to.gguf argus-serve  # model from env
+#   argus-serve <model> --port 8020 ...    # extra args pass through to llama-server
+#
+# Needs llama-server on PATH (e.g. `brew install llama.cpp`).
+set -euo pipefail
+
+MODEL="${1:-${ARGUS_MODEL:-}}"
+[[ -n "$MODEL" && -f "$MODEL" ]] || {
+  echo "usage: argus-serve /path/to/model.gguf [extra llama-server args]" >&2
+  echo "   or: ARGUS_MODEL=/path/to/model.gguf argus-serve" >&2
+  exit 1
+}
+[[ "${1:-}" == "$MODEL" ]] && shift || true   # drop the model arg if it was positional
+
+command -v llama-server >/dev/null 2>&1 || {
+  echo "llama-server not found. Install llama.cpp (macOS: brew install llama.cpp)." >&2
+  exit 1
+}
+
+PORT="${ARGUS_PORT:-8010}"
+CTX="${ARGUS_CTX:-100000}"
+KV_DIR="${ARGUS_KV_DIR:-$HOME/.argus/kv}"
+mkdir -p "$KV_DIR"
+
+exec llama-server -m "$MODEL" \
+  -c "$CTX" -np 1 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
+  -b 2048 -ub 256 -n 8192 --jinja \
+  --port "$PORT" \
+  --slot-save-path "$KV_DIR" --ctx-checkpoints 4 \
+  "$@"

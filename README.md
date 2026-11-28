@@ -10,6 +10,8 @@
 
 Designed by **Faiyaz Ahmad** — [youtube.com/c/BePracticalTech](https://youtube.com/c/BePracticalTech)
 
+![Argus terminal UI — banner, colorized recon output, findings, and the context/effort status bar](docs/screenshot.png)
+
 ---
 
 Argus — the hundred-eyed watchman — is a terminal agent that runs **entirely on your

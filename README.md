@@ -90,16 +90,21 @@ context window that most harnesses would consider too small.
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** with `llama-server` on your `PATH`
   (macOS: `brew install llama.cpp`)
-- The **`Inkling-2-Mini` GGUF model file** (not bundled — download separately)
+- The **`Inkling-2-Mini` GGUF model file** — not bundled; download it yourself from
+  **[`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)** on
+  Hugging Face (see [Download the model](#download-the-model) below)
 - **~24 GB of (V)RAM/unified memory** for the reference quant at 100k context. Less RAM? Lower
   the context (`ARGUS_CTX`) and/or use a smaller quant.
 - A **Metal / CUDA-capable GPU** is strongly recommended (`-ngl 99` offloads all layers); CPU-only
   works but is slow.
 
-**Optional (for web/browser testing):**
+**For web/browser testing (pentest & web recon):**
 
-- The **ego-browser** skill (or any browser skill) installed where Argus discovers skills —
-  enables SPA/JS recon, auth flows, and browser-driven web testing.
+- **[ego-browser](https://lite.ego.app/)** (the *ego lite* browser) installed on the machine, so
+  the `ego-browser` command is on your `PATH`. Argus discovers the bundled **ego-browser skill**
+  and drives the browser for SPA/JS recon, auth flows, and browser-driven web testing. Without it,
+  web work falls back to `curl` and misses browser-only surface. See
+  [Install ego-browser](#install-ego-browser) below.
 
 **Platform:** developed and tested on **macOS (Apple Silicon)**; Linux should work wherever
 llama.cpp and Python ≥ 3.11 do.
@@ -126,6 +131,50 @@ uv build && pipx install dist/argus-0.1.0-py3-none-any.whl   # from a built whee
 To move Argus to another machine, copy the repo (or the built `dist/*.whl`) and run
 `./install.sh` there. The bundled skills (`commit`, `web-recon`) ship inside the package, so they
 work from any directory.
+
+### Download the model
+
+Argus does **not** download the model — grab the GGUF yourself from Unsloth's
+[`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) repo on
+Hugging Face. The reference quant is **`Inkling-2-Mini-UD-IQ3_XXS.gguf`** (fits a 24 GB Mac at
+100k context); the repo also has smaller (`UD-IQ2_XXS`, `UD-IQ1_*`) and larger (`UD-Q4_K_M`, …)
+quants if you have less or more memory.
+
+With the Hugging Face CLI (`pip install -U huggingface_hub`):
+
+```sh
+hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-IQ3_XXS.gguf --local-dir ~/models
+# older huggingface_hub: huggingface-cli download unsloth/Inkling-2-Mini-GGUF \
+#   Inkling-2-Mini-UD-IQ3_XXS.gguf --local-dir ~/models
+```
+
+Or with plain `curl` (no extra tools):
+
+```sh
+mkdir -p ~/models && curl -L \
+  https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ3_XXS.gguf \
+  -o ~/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+```
+
+### Install ego-browser
+
+Web/browser testing goes through **ego-browser** (the *ego lite* browser). Install it so the
+`ego-browser` command is available on your `PATH`:
+
+1. Download and install **ego lite** from **<https://lite.ego.app/>**.
+2. Open the app and complete first-run onboarding (this registers the `ego-browser` command,
+   usually under `~/.local/bin`).
+3. Confirm it's ready:
+
+   ```sh
+   command -v ego-browser        # should print a path
+   ego-browser skill             # prints the browser usage guide
+   ```
+
+Argus ships the **ego-browser skill** inside the package, so once the `ego-browser` command
+exists, Argus loads the skill and writes its own browser-automation scripts on demand — nothing is
+hardcoded. If `ego-browser` isn't installed, Argus still runs; it just can't do browser-driven web
+testing and falls back to `curl`.
 
 ### Start the model server
 

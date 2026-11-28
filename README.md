@@ -10,6 +10,10 @@
 
 Designed by **Faiyaz Ahmad** — [youtube.com/c/BePracticalTech](https://youtube.com/c/BePracticalTech)
 
+> 🧩 **Open source & early.** Argus is open for anyone to use, fork, and contribute to — issues
+> and pull requests are welcome. It's actively evolving, so expect rough edges and frequent
+> improvements. See [Contributing](#contributing).
+
 ![Argus terminal UI — banner, colorized recon output, findings, and the context/effort status bar](docs/screenshot.png)
 
 ---
@@ -294,6 +298,22 @@ are still `todo`, which stops it quitting after the first finding. Export anytim
 Put the engagement's specifics (targets, scope/CIDR, rules of engagement) in `system_prompt_append`
 in your config — they're added under an **Operator instructions** heading.
 
+### Security skills — what exists today (and what's next)
+
+This is **early**. Right now the security focus is **broken access control (BAC)**, and
+specifically **admin vs low-privilege** testing — the highest-impact, easiest-to-get-wrong class:
+
+- A **BAC / access-control skill** that logs in per role, diffs the nav and reachable routes
+  between an **admin** and a **low-priv** user, force-browses admin-only endpoints with a low-priv
+  token, and tries **token/session swapping** to reach another user's or role's data.
+- The bundled **web-recon** skill (browser-first recon with ego-browser) that feeds it the
+  endpoint inventory.
+
+This is deliberately narrow for now — it does BAC admin-vs-user well rather than everything
+shallowly. **We'll absolutely keep improving it**: more vuln classes (IDOR beyond admin/user,
+privilege escalation, auth flows, injection), deeper browser-driven flows, and more automated
+checks. Contributions here are especially welcome — see [Contributing](#contributing).
+
 ## What we've tested so far
 
 - **Long-context handling:** validated the local server against 32k / 64k / 95k-token prompts to
@@ -331,6 +351,25 @@ kv_cache = true
 kv_dir = "~/.argus/kv"     # must match llama-server --slot-save-path
 kv_keep = 3
 ```
+
+## Contributing
+
+Argus is **open source** and built in the open — anyone is welcome to use it, fork it, and
+contribute. It's an early, personal-turned-shared project, so there's plenty to improve.
+
+- **Issues & ideas:** open a GitHub issue — bug reports, feature requests, and "this doc is wrong"
+  are all useful.
+- **Pull requests:** fork, branch, and open a PR. Keep changes focused and run the tests
+  (`uv run pytest`) before submitting.
+- **Where help is most wanted right now:**
+  - **Security skills** — expand beyond admin-vs-low-priv BAC: IDOR, privilege escalation, auth
+    flows, injection classes, deeper ego-browser flows (see
+    [Security skills](#security-skills--what-exists-today-and-whats-next)).
+  - More model/quant and hardware profiles (not just the 24 GB M4 reference).
+  - Docs, examples, and additional skills.
+
+Found a security issue in Argus itself? Please open an issue (or reach out) rather than filing a
+public exploit.
 
 ## Tests
 

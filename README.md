@@ -137,8 +137,10 @@ work from any directory.
 Argus does **not** download the model — grab the GGUF yourself from Unsloth's
 [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) repo on
 Hugging Face. The reference quant is **`Inkling-2-Mini-UD-IQ3_XXS.gguf`** (fits a 24 GB Mac at
-100k context); the repo also has smaller (`UD-IQ2_XXS`, `UD-IQ1_*`) and larger (`UD-Q4_K_M`, …)
-quants if you have less or more memory.
+100k context) —
+[**file page**](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Inkling-2-Mini-UD-IQ3_XXS.gguf);
+the repo also has smaller (`UD-IQ2_XXS`, `UD-IQ1_*`) and larger (`UD-Q4_K_M`, …) quants if you
+have less or more memory.
 
 With the Hugging Face CLI (`pip install -U huggingface_hub`):
 

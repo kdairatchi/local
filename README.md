@@ -73,6 +73,96 @@ budget most harnesses would consider too small.
 - **Packaging.** `install.sh`, an `argus-serve` helper that launches the model with tuned
   flags, and a proper Python package.
 
+## Architecture
+
+Everything in the diagram runs **on your machine** — the only process Argus talks to is a local
+`llama-server`. The agent loop drives the model through `LlamaClient` (streaming, prompt-cache
+aware), dispatches tool calls through a permission gate, reaches the web only through skills like
+ego-browser, and keeps its durable state (sessions, KV cache, engagement tracker, memory) under
+`~/.argus` so work survives restarts and context compaction.
+
+```mermaid
+flowchart TB
+    subgraph machine["🖥️  Your machine — 100% local · nothing leaves the box"]
+        direction TB
+
+        subgraph ui["Terminal UI · rich + prompt_toolkit"]
+            IN["⌨️ You<br/>prompts · /commands · Ctrl-O"]
+            OUT["🪶 Rendered output<br/>banner · colorized tools · collapsible thinking · findings · status bar"]
+        end
+
+        subgraph core["Argus agent core"]
+            LOOP["Agent loop<br/>(agent.py)"]
+            PROF["Profile<br/>coding · pentest"]
+            CONV["Conversation<br/>append-only history + compaction"]
+            PERM["Permissions<br/>y · a · n"]
+        end
+
+        subgraph tools["Tools"]
+            FS["fs<br/>read · edit · write · list · glob · grep"]
+            SH["bash"]
+            SK["load_skill"]
+            ENG["engagement<br/>track · finding · coverage"]
+            MEM["remember"]
+        end
+
+        subgraph skills["Skills · progressive disclosure"]
+            BUND["bundled<br/>commit · web-recon"]
+            EXT["external<br/>ego-browser · access-control"]
+        end
+
+        BROWSER["ego-browser<br/>browser automation"]
+        TARGET[("local files ·<br/>target web apps")]
+
+        subgraph model["Model backend"]
+            CLIENT["LlamaClient<br/>httpx SSE · cache_prompt · slot save/restore"]
+            SERVER["llama-server (llama.cpp)"]
+            GGUF{{"Inkling-2-Mini<br/>GGUF"}}
+        end
+
+        subgraph store["Persistent state · ~/.argus"]
+            SESS[("sessions")]
+            KV[("kv cache")]
+            ENGST[("engagement")]
+            MEMST[("memory")]
+        end
+    end
+
+    IN --> LOOP
+    LOOP --> OUT
+    LOOP --> PROF
+    LOOP --> CONV
+    LOOP -->|tool calls| PERM
+    PERM --> tools
+    LOOP <-->|streamed reply| CLIENT
+    CLIENT <--> SERVER
+    SERVER <--> GGUF
+
+    SK --> skills
+    SH -->|runs| BROWSER
+    EXT -.drives.-> BROWSER
+    BROWSER --> TARGET
+    FS --> TARGET
+
+    CONV -.save/restore.-> SESS
+    CLIENT -.save/restore.-> KV
+    ENG --> ENGST
+    MEM --> MEMST
+    ENGST -.re-injected on compaction.-> CONV
+
+    classDef core fill:#ede9fe,stroke:#c084fc,color:#1e1b2e;
+    classDef tool fill:#cffafe,stroke:#22d3ee,color:#06323a;
+    classDef data fill:#ccfbf1,stroke:#5eead4,color:#10322e;
+    classDef ext fill:#fef3c7,stroke:#fcd34d,color:#3a2e05;
+    classDef mdl fill:#c084fc,stroke:#7c5aa6,color:#1b1030;
+
+    class LOOP,PROF,CONV,PERM core;
+    class FS,SH,SK,ENG,MEM tool;
+    class SESS,KV,ENGST,MEMST,TARGET data;
+    class BUND,EXT,BROWSER ext;
+    class CLIENT,SERVER,GGUF mdl;
+```
+
 ## The model
 
 | | |

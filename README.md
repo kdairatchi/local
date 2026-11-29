@@ -20,25 +20,28 @@ Designed by **Faiyaz Ahmad** — [youtube.com/c/BePracticalTech](https://youtube
 
 Argus — the hundred-eyed watchman — is a terminal agent that runs **entirely on your
 machine**. No API keys, no cloud, no telemetry: your code, your targets, and every token of
-every conversation stay on the box. It was built from the ground up around one small, fast
-model (`Inkling-2-Mini`) and the reality of running it on consumer hardware — a 24 GB Apple
-M4 — so it squeezes a genuinely capable coding and security-testing agent out of a model and a
-context window that most harnesses would consider too small.
+every conversation stay on the box. It's **designed to run on smaller machines with a small
+context window**, yet tuned to work with **high precision** — the whole harness exists to get a
+genuinely capable coding and security-testing agent out of a compact local model and a context
+budget most harnesses would consider too small.
 
 ## Why Argus
 
 - **100% local, 100% private.** Everything runs against a local `llama-server`. Nothing
   leaves your machine — ideal for proprietary code and for authorized pentest engagements where
   sending target data to a third-party API is a non-starter.
+- **Runs on smaller machines.** Argus targets a compact, quantized model and a modest context
+  window, so it's meant to run on everyday hardware rather than requiring a big GPU rig. Use a
+  smaller or larger quant to fit whatever memory you have.
+- **Small context, high precision.** Because the context budget is deliberately small, Argus
+  spends it carefully — frozen prompt prefix, early compaction while the cache is warm, capped and
+  pageable tool output, and a durable out-of-context tracker — so answers stay accurate and
+  focused instead of drifting as context fills.
 - **Designed around Inkling-2-Mini, not bolted on.** Most agents assume a frontier model
   behind a cloud API. Argus is built for the *opposite* case: a small quantized model where
   prompt processing is the bottleneck. Every design choice — append-only history, a frozen
   system prompt, KV-cache save/restore — exists to keep the prompt cache warm so the model
   responds in seconds instead of minutes.
-- **Short context window, high impact.** The model's usable context is small by frontier
-  standards, so Argus treats context as a scarce resource: it compacts early while the cache is
-  still warm, caps and pages tool output, and — for pentest work — keeps a *durable* coverage
-  and findings tracker outside the context so nothing important is ever summarized away.
 - **One model, two jobs.** A **coding** profile for everyday software work and a **pentest**
   profile for authorized security engagements, both from the same local model.
 
@@ -76,9 +79,8 @@ context window that most harnesses would consider too small.
 |---|---|
 | **Model** | `Inkling-2-Mini` (GGUF, e.g. `Inkling-2-Mini-UD-IQ3_XXS.gguf`) |
 | **Runtime** | [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` (OpenAI-compatible API) |
-| **Reference hardware** | Apple **M4, 24 GB** unified memory |
 | **Context** | served at 100k; Argus compacts at 32k and hard-stops at 48k |
-| **Quantization** | `IQ3_XXS` weights + `q8_0` KV cache (fits 24 GB with flash-attention) |
+| **Quantization** | `IQ3_XXS` weights + `q8_0` KV cache (flash-attention enabled); pick a smaller or larger quant to match your memory |
 
 ## Requirements
 
@@ -95,14 +97,15 @@ context window that most harnesses would consider too small.
 **To run the model (separate from Argus):**
 
 - **[llama.cpp](https://github.com/ggml-org/llama.cpp)** with `llama-server` on your `PATH`
-  (macOS: `brew install llama.cpp`)
+  (any platform it builds on; e.g. via your package manager)
 - The **`Inkling-2-Mini` GGUF model file** — not bundled; download it yourself from
   **[`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)** on
   Hugging Face (see [Download the model](#download-the-model) below)
-- **~24 GB of (V)RAM/unified memory** for the reference quant at 100k context. Less RAM? Lower
-  the context (`ARGUS_CTX`) and/or use a smaller quant.
-- A **Metal / CUDA-capable GPU** is strongly recommended (`-ngl 99` offloads all layers); CPU-only
-  works but is slow.
+- Enough memory to hold the model + KV cache. The default `IQ3_XXS` quant is sized for smaller
+  machines; if memory is tight, lower the context (`ARGUS_CTX`) and/or pick a smaller quant —
+  bigger quants are there too if you have room.
+- A GPU is recommended for speed (`-ngl 99` offloads the layers), but CPU-only also works
+  (slower).
 
 **For web/browser testing (pentest & web recon):**
 
@@ -112,8 +115,7 @@ context window that most harnesses would consider too small.
   web work falls back to `curl` and misses browser-only surface. See
   [Install ego-browser](#install-ego-browser) below.
 
-**Platform:** developed and tested on **macOS (Apple Silicon)**; Linux should work wherever
-llama.cpp and Python ≥ 3.11 do.
+**Platform:** cross-platform — it should run anywhere llama.cpp and Python ≥ 3.11 do.
 
 ## Install
 
@@ -142,8 +144,8 @@ work from any directory.
 
 Argus does **not** download the model — grab the GGUF yourself from Unsloth's
 [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) repo on
-Hugging Face. The reference quant is **`Inkling-2-Mini-UD-IQ3_XXS.gguf`** (fits a 24 GB Mac at
-100k context) —
+Hugging Face. The default quant is **`Inkling-2-Mini-UD-IQ3_XXS.gguf`** (compact — sized for
+smaller machines, at 100k context) —
 [**file page**](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Inkling-2-Mini-UD-IQ3_XXS.gguf);
 the repo also has smaller (`UD-IQ2_XXS`, `UD-IQ1_*`) and larger (`UD-Q4_K_M`, …) quants if you
 have less or more memory.
@@ -365,7 +367,7 @@ contribute. It's an early, personal-turned-shared project, so there's plenty to 
   - **Security skills** — expand beyond admin-vs-low-priv BAC: IDOR, privilege escalation, auth
     flows, injection classes, deeper ego-browser flows (see
     [Security skills](#security-skills--what-exists-today-and-whats-next)).
-  - More model/quant and hardware profiles (not just the 24 GB M4 reference).
+  - More model/quant and hardware profiles across a range of machines.
   - Docs, examples, and additional skills.
 
 Found a security issue in Argus itself? Please open an issue (or reach out) rather than filing a

@@ -107,8 +107,8 @@ flowchart TB
         end
 
         subgraph skills["Skills · progressive disclosure"]
-            BUND["bundled<br/>commit · web-recon"]
-            EXT["external<br/>ego-browser · access-control"]
+            BUND["bundled<br/>commit · web-recon · access-control"]
+            EXT["external<br/>ego-browser"]
         end
 
         BROWSER["ego-browser<br/>browser automation"]
@@ -227,7 +227,7 @@ uv build && pipx install dist/argus-0.1.0-py3-none-any.whl   # from a built whee
 ```
 
 To move Argus to another machine, copy the repo (or the built `dist/*.whl`) and run
-`./install.sh` there. The bundled skills (`commit`, `web-recon`) ship inside the package, so they
+`./install.sh` there. The bundled skills (`commit`, `web-recon`, `access-control-testing`) ship inside the package, so they
 work from any directory.
 
 ### Download the model
@@ -395,10 +395,11 @@ in your config — they're added under an **Operator instructions** heading.
 This is **early**. Right now the security focus is **broken access control (BAC)**, and
 specifically **admin vs low-privilege** testing — the highest-impact, easiest-to-get-wrong class:
 
-- A **BAC / access-control skill** that logs in per role, diffs the nav and reachable routes
-  between an **admin** and a **low-priv** user, force-browses admin-only endpoints with a low-priv
-  token, and tries **token/session swapping** to reach another user's or role's data.
-- The bundled **web-recon** skill (browser-first recon with ego-browser) that feeds it the
+- The bundled **`access-control-testing`** skill that logs in per role, diffs the nav and
+  reachable routes between an **admin** and a **low-priv** user, force-browses admin-only endpoints
+  with a low-priv token, probes reads and writes against an expected-status matrix, checks
+  client-supplied privileged fields (`role`, `isAdmin`, …), and tries **token/session swapping**.
+- The bundled **`web-recon`** skill (browser-first recon with ego-browser) that feeds it the
   endpoint inventory.
 
 This is deliberately narrow for now — it does BAC admin-vs-user well rather than everything

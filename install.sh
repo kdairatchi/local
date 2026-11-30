@@ -2,12 +2,13 @@
 # Argus installer — installs the `argus` CLI from this source tree and sets up
 # its data dir and a default config. Re-runnable (upgrades in place).
 #
-#   ./install.sh            # install/upgrade argus
-#   ./install.sh --help     # usage
+#   ./install.sh                 # install/upgrade argus
+#   ./install.sh --with-model    # also download the model GGUF (several GB)
+#   ./install.sh --help          # usage
 #
 # Requires Python >=3.11. Uses uv if present (recommended), else pipx, else a
-# plain venv. Does NOT install llama-server or the model — see README / the
-# `argus serve` helper the installer links.
+# plain venv. Does NOT install llama-server. The model is only downloaded with
+# --with-model (or ARGUS_PULL_MODEL=1); see the README.
 set -euo pipefail
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,25 +16,54 @@ ARGUS_HOME="${ARGUS_HOME:-$HOME/.argus}"
 BIN_DIR="${ARGUS_BIN_DIR:-$HOME/.local/bin}"
 PY_MIN="3.11"
 
+# Model download (opt-in). Overridable via env.
+MODEL_DIR="${ARGUS_MODEL_DIR:-$HOME/models}"
+MODEL_REPO="${ARGUS_MODEL_REPO:-unsloth/Inkling-2-Mini-GGUF}"
+MODEL_QUANT="${ARGUS_MODEL_QUANT:-Inkling-2-Mini-UD-IQ3_XXS}"   # the .gguf basename
+WITH_MODEL=0
+MODEL_PATH=""
+
 say()  { printf '\033[38;5;141m▟█▙\033[0m %s\n' "$*"; }
 ok()   { printf '  \033[38;5;121m✓\033[0m %s\n' "$*"; }
 warn() { printf '  \033[38;5;221m!\033[0m %s\n' "$*"; }
 die()  { printf '  \033[38;5;217m✗ %s\033[0m\n' "$*" >&2; exit 1; }
 
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+show_help() {
   cat <<'USAGE'
 Argus installer — installs the `argus` CLI from this source tree and sets up
 its data dir and a default config. Re-runnable (upgrades in place).
 
-  ./install.sh            install or upgrade argus
-  ./install.sh --help     this message
+  ./install.sh                 install or upgrade argus
+  ./install.sh --with-model    also download the model GGUF (several GB)
+  ./install.sh --with-model=Inkling-2-Mini-UD-IQ4_XS   pick a specific quant
+  ./install.sh --help          this message
 
 Requires Python >=3.11. Prefers uv, then pipx, then a plain venv. Does NOT
-install llama-server or the model — use `argus-serve` and see the README.
-Honors ARGUS_HOME (data dir) and ARGUS_BIN_DIR (symlink location).
+install llama-server — use `argus-serve` and see the README.
+
+The model is downloaded only with --with-model (or ARGUS_PULL_MODEL=1), via
+`hf` / `huggingface-cli` if available, else `curl` (resumable). It is skipped
+if the file already exists.
+
+Env overrides:
+  ARGUS_HOME        data dir                (default ~/.argus)
+  ARGUS_BIN_DIR     symlink location        (default ~/.local/bin)
+  ARGUS_MODEL_DIR   where to put the model  (default ~/models)
+  ARGUS_MODEL_REPO  Hugging Face repo       (default unsloth/Inkling-2-Mini-GGUF)
+  ARGUS_MODEL_QUANT GGUF basename           (default Inkling-2-Mini-UD-IQ3_XXS)
+  ARGUS_PULL_MODEL  set to 1 to force the model download
 USAGE
-  exit 0
-fi
+}
+
+for arg in "$@"; do
+  case "$arg" in
+    -h|--help)        show_help; exit 0 ;;
+    --with-model)     WITH_MODEL=1 ;;
+    --with-model=*)   WITH_MODEL=1; MODEL_QUANT="${arg#*=}" ;;
+    *)                warn "ignoring unknown argument: $arg" ;;
+  esac
+done
+[[ "${ARGUS_PULL_MODEL:-0}" == "1" ]] && WITH_MODEL=1
 
 say "Installing Argus from $SRC"
 
@@ -61,6 +91,35 @@ install_with_venv() {
   mkdir -p "$BIN_DIR"
   ln -sf "$venv/bin/argus" "$BIN_DIR/argus"
   ok "installed into $venv and linked $BIN_DIR/argus"
+}
+
+# Download the model GGUF (only when --with-model / ARGUS_PULL_MODEL=1).
+pull_model() {
+  local file="${MODEL_QUANT}.gguf"
+  local dest="$MODEL_DIR/$file"
+  if [[ -f "$dest" && -s "$dest" ]]; then
+    MODEL_PATH="$dest"
+    ok "model already present — skipping download ($dest)"
+    return 0
+  fi
+  mkdir -p "$MODEL_DIR"
+  say "Downloading model $file from $MODEL_REPO — this is several GB, grab a coffee…"
+  if command -v hf >/dev/null 2>&1; then
+    hf download "$MODEL_REPO" "$file" --local-dir "$MODEL_DIR" || die "model download failed (hf)"
+  elif command -v huggingface-cli >/dev/null 2>&1; then
+    huggingface-cli download "$MODEL_REPO" "$file" --local-dir "$MODEL_DIR" \
+      || die "model download failed (huggingface-cli)"
+  elif command -v curl >/dev/null 2>&1; then
+    # --continue-at - resumes a partial file; --fail errors on 404 instead of saving HTML.
+    curl -L --fail --retry 3 --continue-at - \
+      "https://huggingface.co/${MODEL_REPO}/resolve/main/${file}" -o "$dest" \
+      || die "model download failed (curl) — check the quant name: $MODEL_QUANT"
+  else
+    die "need 'hf', 'huggingface-cli', or 'curl' to download the model"
+  fi
+  [[ -f "$dest" && -s "$dest" ]] || die "download produced no file at $dest"
+  MODEL_PATH="$dest"
+  ok "model ready: $dest"
 }
 
 if command -v uv >/dev/null 2>&1;   then install_with_uv
@@ -97,6 +156,13 @@ if [[ -f "$SRC/scripts/argus-serve" ]]; then
   ok "linked argus-serve (starts llama-server with the tuned flags)"
 fi
 
+# Optionally download the model.
+if [[ "$WITH_MODEL" == "1" ]]; then
+  pull_model
+else
+  warn "model not downloaded (run with --with-model to fetch it; see the README)"
+fi
+
 echo
 "$ARGUS_CMD" --version 2>/dev/null && ok "argus is callable" || true
 case ":$PATH:" in
@@ -106,6 +172,11 @@ esac
 
 echo
 say "Next:"
-echo "  1. Install llama.cpp and get the model (see README)."
-echo "  2. Start the server:   argus-serve /path/to/model.gguf"
+echo "  1. Install llama.cpp (e.g. via your package manager)."
+if [[ -n "$MODEL_PATH" ]]; then
+  echo "  2. Start the server:   argus-serve $MODEL_PATH"
+else
+  echo "  2. Get the model, then:  argus-serve /path/to/model.gguf"
+  echo "     (or re-run:  ./install.sh --with-model)"
+fi
 echo "  3. Run:                argus            (or: argus --profile pentest)"

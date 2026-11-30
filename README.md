@@ -217,7 +217,17 @@ From a checkout of this repo:
 
 This installs the `argus` command (via `uv tool`, else `pipx`, else a venv), links an
 `argus-serve` helper, and creates `~/.argus` with a default `config.toml`. Re-run it to upgrade.
-It does **not** install llama.cpp or the model (see below).
+It does **not** install llama.cpp. By default it doesn't download the model either, but you can
+opt in:
+
+```sh
+./install.sh --with-model      # also download the model GGUF (several GB)
+```
+
+This fetches the default quant to `~/models` (via `hf`/`huggingface-cli` if present, else `curl`,
+and skips it if already there). Pick another quant with `--with-model=Inkling-2-Mini-UD-IQ4_XS`,
+or set `ARGUS_MODEL_DIR` / `ARGUS_MODEL_REPO` / `ARGUS_MODEL_QUANT`. See
+[Download the model](#download-the-model) for the manual route.
 
 Other ways:
 
@@ -232,7 +242,8 @@ work from any directory.
 
 ### Download the model
 
-Argus does **not** download the model — grab the GGUF yourself from Unsloth's
+The installer can fetch it for you with `./install.sh --with-model` (above). To do it manually,
+grab the GGUF from Unsloth's
 [`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) repo on
 Hugging Face. The default quant is **`Inkling-2-Mini-UD-IQ3_XXS.gguf`** (compact — sized for
 smaller machines, at 100k context) —

@@ -89,6 +89,7 @@ class Config:
     auto_allow: list[str] = field(default_factory=lambda: [
         "read_file", "list_dir", "glob", "grep", "read_output", "load_skill",
         "track", "finding", "coverage",  # the agent's own bookkeeping
+        "bbcli",                          # bbcli is scope/dedup-aware itself
     ])
     home_dir: Path = HOME_DIR
     # Skill folders shared with other agents (e.g. installed by ego-browser).

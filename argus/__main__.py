@@ -38,6 +38,7 @@ COMMANDS = {
     "health": "check backend + bbcli + journal reachability",
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
+    "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus]",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -233,6 +234,96 @@ def pick_session(agent: Agent, console: Console) -> str | None:
 
 
 # -- commands -----------------------------------------------------------------
+
+def _tail_journal(arg: str, console: Console) -> None:
+    """Filtered tail of the shared v2 hunt journal. Supports:
+        -n N          last N entries (default 20)
+        --class VC    vuln_class filter (substring match)
+        --target T    target filter (substring match)
+        --brain       only entries whose technique starts with "brain:"
+        --argus       only entries whose technique starts with "argus:"
+    Severity is color-coded so critical/high stand out when skimming.
+    """
+    import json, shlex
+    tokens = shlex.split(arg) if arg else []
+    n = 20
+    cls = target = None
+    want_brain = want_argus = False
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "-n" and i + 1 < len(tokens):
+            try:
+                n = int(tokens[i + 1])
+            except ValueError:
+                console.print(f"  [err]-n expects an int, got {tokens[i+1]!r}[/]")
+                return
+            i += 2; continue
+        if t == "--class" and i + 1 < len(tokens):
+            cls = tokens[i + 1].lower(); i += 2; continue
+        if t == "--target" and i + 1 < len(tokens):
+            target = tokens[i + 1].lower(); i += 2; continue
+        if t == "--brain":
+            want_brain = True; i += 1; continue
+        if t == "--argus":
+            want_argus = True; i += 1; continue
+        console.print(f"  [err]unknown flag {t!r}[/] [muted]— see /help[/]")
+        return
+
+    if not SHARED_JOURNAL.exists():
+        console.print(f"  [muted]{SHARED_JOURNAL} does not exist yet — no probes/findings logged.[/]")
+        return
+
+    rows: list[dict] = []
+    try:
+        with SHARED_JOURNAL.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    entry = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if cls and cls not in str(entry.get("vuln_class", "")).lower():
+                    continue
+                if target and target not in str(entry.get("target", "")).lower():
+                    continue
+                tech = str(entry.get("technique", ""))
+                if want_brain and not tech.startswith("brain:"):
+                    continue
+                if want_argus and not tech.startswith("argus:"):
+                    continue
+                rows.append(entry)
+    except OSError as e:
+        console.print(f"  [err]Could not read {SHARED_JOURNAL}: {e}[/]")
+        return
+
+    rows = rows[-n:]
+    if not rows:
+        console.print("  [muted]No matching entries.[/]")
+        return
+
+    sev_style = {"critical": "err", "high": "err", "medium": "accent",
+                 "low": "muted", "informational": "muted"}
+    t = Table(box=None, padding=(0, 1))
+    for col in ("time", "target", "sev", "class", "technique", "title"):
+        t.add_column(col, style="muted")
+    for entry in rows:
+        sev = str(entry.get("severity", ""))
+        style = sev_style.get(sev, "muted")
+        ts = str(entry.get("ts", ""))[11:19]  # HH:MM:SS from ISO
+        t.add_row(
+            ts,
+            str(entry.get("target", ""))[:20],
+            f"[{style}]{sev}[/]",
+            str(entry.get("vuln_class", ""))[:16],
+            str(entry.get("technique", ""))[:30],
+            str(entry.get("title", ""))[:60],
+        )
+    console.print(Padding(t, (0, 0, 0, 2)))
+    console.print(f"  [muted]{len(rows)} entries · {SHARED_JOURNAL}[/]")
+
 
 def _health_check(agent: Agent, console: Console) -> None:
     """One-screen status: backend reachable, bbcli resolvable, shared journal
@@ -471,6 +562,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_model(agent, arg, console)
     elif cmd == "settings":
         _show_settings(agent, console)
+    elif cmd == "journal":
+        _tail_journal(arg, console)
     elif cmd == "help":
         t = Table(box=None, padding=(0, 2))
         t.add_column(style="accent")

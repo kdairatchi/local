@@ -38,12 +38,12 @@ COMMANDS = {
     "health": "check backend + bbcli + journal reachability",
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
-    "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus] · /journal gc [--before Nd] [--keep N] [--dry-run]",
+    "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus] · /journal gc [--before Nd] [--keep N] [--dry-run] · /journal check",
     "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] (replays crashed phases) · /auto retro <handle> · /auto report <handle> [--out path] · /auto config <handle>",
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
-    "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron delete <id> · /cron health",
+    "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -668,6 +668,20 @@ def _handle_cron(agent: Agent, arg: str, console: Console) -> None:
                           f"[muted]schedule=[/][accent]{sched}[/]")
         return
 
+    if tokens[0] == "run":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /cron run <id>[/]")
+            return
+        try:
+            res = cronlord.run_job(tokens[1])
+        except cronlord.CronLordError as e:
+            console.print(f"  [err]CronLord: {e}[/]")
+            return
+        run_id = res.get("id") or res.get("run_id") or tokens[1]
+        console.print(f"  [ok]Queued[/] [accent]{tokens[1]}[/] "
+                      f"[muted]→ run_id={run_id}[/]")
+        return
+
     if tokens[0] == "delete":
         if len(tokens) < 2:
             console.print("  [err]Usage: /cron delete <id>[/]")
@@ -1022,9 +1036,44 @@ def _journal_gc(arg: str, console: Console) -> None:
     except RuntimeError as e:
         console.print(f"  [err]{e}[/]")
         return
+    if not dry_run and res.dropped > 0:
+        try:
+            from argus.digest import invalidate_cache
+            invalidate_cache()
+        except Exception:
+            pass
     console.print(f"  [ok]{res.summary()}[/]")
     if res.backup_path:
         console.print(f"  [muted]backup: {res.backup_path}[/]")
+
+
+def _journal_check(arg: str, console: Console) -> None:
+    """/journal check [--limit N]  — non-destructive integrity scan.
+    Reports malformed JSON, schema-version mismatches, missing timestamps,
+    clock-skew-impossible timestamps.
+    """
+    import shlex
+    from argus.journal_gc import check as _gc_check
+    tokens = shlex.split(arg) if arg else []
+    limit = 20
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--limit" and i + 1 < len(tokens):
+            try:
+                limit = int(tokens[i + 1])
+            except ValueError:
+                console.print(f"  [err]--limit expects int, got {tokens[i+1]!r}[/]")
+                return
+            i += 2; continue
+        console.print(f"  [err]Unknown /journal check flag {t!r}[/]")
+        return
+    result = _gc_check()
+    console.print(f"  [{'ok' if result.clean else 'err'}]{result.summary()}[/]")
+    if not result.clean:
+        for issue in result.issues[:limit]:
+            console.print(f"    [muted]line {issue.line_no}[/] "
+                          f"[err]{issue.kind}[/]  [muted]{issue.detail}[/]")
 
 
 def _tail_journal(arg: str, console: Console) -> None:
@@ -1042,6 +1091,9 @@ def _tail_journal(arg: str, console: Console) -> None:
     tokens = shlex.split(arg) if arg else []
     if tokens and tokens[0] == "gc":
         _journal_gc(" ".join(tokens[1:]), console)
+        return
+    if tokens and tokens[0] == "check":
+        _journal_check(" ".join(tokens[1:]), console)
         return
     n = 20
     cls = target = None
@@ -1543,6 +1595,9 @@ def main() -> None:
                     help="always retain this many latest entries per target (default 20)")
     ap.add_argument("--journal-gc-dry-run", action="store_true",
                     help="print what would be pruned and exit, do not rewrite the file")
+    ap.add_argument("--journal-check", action="store_true",
+                    help="scan the journal for malformed rows, schema-version mismatches, "
+                         "and impossible timestamps. Exit 0 if clean, 1 if any issues.")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")
@@ -1583,6 +1638,16 @@ def main() -> None:
             gc_args += " --dry-run"
         _journal_gc(gc_args, console)
         return
+
+    # Headless journal integrity check — exit code reflects clean/dirty.
+    if args.journal_check:
+        from argus.journal_gc import check as _gc_check
+        res = _gc_check()
+        console.print(f"  [{'ok' if res.clean else 'err'}]{res.summary()}[/]")
+        for issue in res.issues[:30]:
+            console.print(f"    [muted]line {issue.line_no}[/] "
+                          f"[err]{issue.kind}[/]  [muted]{issue.detail}[/]")
+        sys.exit(0 if res.clean else 1)
 
     if cfg.backend == "lmstudio":
         client = LMStudioClient(cfg.server_url, api_key=cfg.api_key)

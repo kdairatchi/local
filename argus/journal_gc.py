@@ -58,6 +58,88 @@ def _parse_ts(iso: str) -> float | None:
         return None
 
 
+@dataclass
+class CheckIssue:
+    line_no: int
+    kind: str      # "malformed-json" | "schema-mismatch" | "missing-ts"
+                   # | "future-ts" | "prehistoric-ts"
+    detail: str
+
+
+@dataclass
+class CheckResult:
+    scanned: int
+    issues: list[CheckIssue]
+
+    @property
+    def clean(self) -> bool:
+        return not self.issues
+
+    def summary(self) -> str:
+        if self.clean:
+            return f"scanned={self.scanned} · clean"
+        counts: dict[str, int] = {}
+        for i in self.issues:
+            counts[i.kind] = counts.get(i.kind, 0) + 1
+        bits = ", ".join(f"{k}:{v}" for k, v in sorted(counts.items()))
+        return f"scanned={self.scanned} · issues={len(self.issues)} ({bits})"
+
+
+def check(journal_path: Path | None = None,
+          future_tolerance_s: int = 60) -> CheckResult:
+    """Non-destructive scan for malformed rows, missing/impossible timestamps,
+    and schema-version mismatches. Does not rewrite anything.
+
+    future_tolerance_s: a timestamp that far in the future is still ok (clock
+    skew between host + a remote worker is normal). Beyond that, flag it.
+    """
+    jpath = journal_path or SHARED_JOURNAL
+    if not jpath.exists():
+        return CheckResult(scanned=0, issues=[])
+    now = time.time()
+    issues: list[CheckIssue] = []
+    scanned = 0
+    with jpath.open() as f:
+        for line_no, raw in enumerate(f, start=1):
+            raw = raw.rstrip("\n")
+            if not raw.strip():
+                continue
+            scanned += 1
+            try:
+                e = json.loads(raw)
+            except json.JSONDecodeError as err:
+                issues.append(CheckIssue(line_no=line_no, kind="malformed-json",
+                                          detail=f"{err.msg} at pos {err.pos}"))
+                continue
+            if not isinstance(e, dict):
+                issues.append(CheckIssue(line_no=line_no, kind="malformed-json",
+                                          detail="top-level is not an object"))
+                continue
+            sv = e.get("schema_version")
+            if sv != 2:
+                issues.append(CheckIssue(line_no=line_no, kind="schema-mismatch",
+                                          detail=f"schema_version={sv!r}"))
+            ts_raw = e.get("ts")
+            if not ts_raw:
+                issues.append(CheckIssue(line_no=line_no, kind="missing-ts",
+                                          detail="ts missing or empty"))
+                continue
+            ts = _parse_ts(str(ts_raw))
+            if ts is None:
+                issues.append(CheckIssue(line_no=line_no, kind="missing-ts",
+                                          detail=f"ts={ts_raw!r} not parseable"))
+                continue
+            if ts - now > future_tolerance_s:
+                issues.append(CheckIssue(line_no=line_no, kind="future-ts",
+                                          detail=f"ts={ts_raw!r} is "
+                                                 f"{int(ts - now)}s in the future"))
+            elif ts < 946684800:  # 2000-01-01 UTC — any journal entry before
+                                   # that is clock-dead-battery territory.
+                issues.append(CheckIssue(line_no=line_no, kind="prehistoric-ts",
+                                          detail=f"ts={ts_raw!r} is before 2000"))
+    return CheckResult(scanned=scanned, issues=issues)
+
+
 def run(
     *,
     before_days: int = 90,

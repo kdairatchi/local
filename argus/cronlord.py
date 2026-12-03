@@ -130,6 +130,29 @@ def list_jobs(tag_filter: str | None = "argus") -> list[dict]:
     return jobs
 
 
+def run_job(job_id: str) -> dict:
+    """POST /api/jobs/:id/run — fire a registered job now. Returns the run
+    descriptor CronLord responds with."""
+    ep = resolve_endpoint()
+    if not ep.token:
+        raise CronLordError("CRONLORD_ADMIN_TOKEN is not set")
+    headers = {"X-CronLord-Admin-Token": ep.token}
+    try:
+        with _client() as c:
+            r = c.post(f"{ep.url.rstrip('/')}/api/jobs/{job_id}/run",
+                       headers=headers)
+    except httpx.HTTPError as e:
+        raise CronLordError(f"transport: {e}")
+    if r.status_code == 404:
+        raise CronLordError(f"no job with id {job_id!r}")
+    if r.status_code not in (200, 201, 202):
+        raise CronLordError(f"HTTP {r.status_code}: {r.text[:300]}")
+    try:
+        return r.json()
+    except json.JSONDecodeError:
+        return {"id": job_id, "status": "queued"}
+
+
 def delete_job(job_id: str) -> bool:
     """DELETE /api/jobs/:id. Returns True if the daemon reported deleted=true."""
     ep = resolve_endpoint()

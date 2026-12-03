@@ -411,6 +411,13 @@ class Pilot:
             self.on_event(f"retro: {r.summary()}")
         except Exception as e:
             self.on_event(f"retro skipped: {type(e).__name__}: {e}")
+        # Invalidate the compact-digest cache so the next ai-mode session
+        # sees this pilot's findings when it loads its system prompt.
+        try:
+            from argus.digest import invalidate_cache
+            invalidate_cache()
+        except Exception:
+            pass
         self.on_event(f"pilot done: {self.state.summary()}")
 
 

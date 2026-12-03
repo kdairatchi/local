@@ -161,9 +161,8 @@ class Agent:
         # use the LLM system prompt for routing decisions.
         if self.cfg.digest_in_context and self.mode == "ai":
             try:
-                from argus.digest import build as _digest_build, format_compact as _digest_fmt
-                rows = _digest_build(limit=self.cfg.digest_in_context_limit)
-                block = _digest_fmt(rows, limit=self.cfg.digest_in_context_limit)
+                from argus.digest import compact_cached as _digest_cached
+                block = _digest_cached(limit=self.cfg.digest_in_context_limit)
                 if block:
                     append = (append + "\n\n" + block).strip()
             except Exception:

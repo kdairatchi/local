@@ -10,10 +10,21 @@ Used by /digest and by the end of a /campaign run.
 
 from __future__ import annotations
 
+import os
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from argus.retro import Retro, compute as compute_retro
 from argus.target_picker import TargetScore, rank as rank_targets
+
+
+CACHE_DIR = Path("~/.argus/cache").expanduser()
+CACHE_PATH = CACHE_DIR / "digest-compact.txt"
+# How long a cached compact digest is considered fresh enough to reuse
+# without re-mining the journal. 15 minutes balances staleness against the
+# noticeable cost of a full journal scan + per-handle retro computation.
+CACHE_TTL_S = 15 * 60
 
 
 @dataclass
@@ -43,6 +54,49 @@ class DigestRow:
             dupes=list(retro.dupes),
             phase_errors=list(retro.phase_errors),
         )
+
+
+def compact_cached(limit: int = 5, ttl_s: int = CACHE_TTL_S) -> str:
+    """Return a compact digest block, read from cache when fresh, rebuilt
+    and cached otherwise. Empty string on empty journal — never raises.
+
+    The cache lives at ~/.argus/cache/digest-compact.txt alongside a .meta
+    sidecar storing (timestamp, limit). A limit mismatch invalidates the
+    cache, so consecutive ai-mode sessions with the same limit reuse the
+    same block instead of re-scanning the journal.
+    """
+    try:
+        meta = CACHE_PATH.with_suffix(".meta")
+        if CACHE_PATH.exists() and meta.exists():
+            try:
+                ts_s, cached_limit_s = meta.read_text().strip().split()
+                ts, cached_limit = float(ts_s), int(cached_limit_s)
+            except ValueError:
+                ts, cached_limit = 0.0, -1
+            if cached_limit == limit and (time.time() - ts) < ttl_s:
+                return CACHE_PATH.read_text()
+    except OSError:
+        pass
+
+    rows = build(limit=limit)
+    block = format_compact(rows, limit=limit)
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        CACHE_PATH.write_text(block)
+        CACHE_PATH.with_suffix(".meta").write_text(f"{time.time()} {limit}")
+    except OSError:
+        pass  # cache is best-effort; stale reads just rebuild
+    return block
+
+
+def invalidate_cache() -> None:
+    """Drop the cached compact digest. Called after /journal gc and after a
+    pilot writes new findings so the next session sees fresh data."""
+    for p in (CACHE_PATH, CACHE_PATH.with_suffix(".meta")):
+        try:
+            p.unlink()
+        except (OSError, FileNotFoundError):
+            pass
 
 
 def format_compact(rows: list["DigestRow"], limit: int = 5) -> str:

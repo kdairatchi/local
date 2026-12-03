@@ -1,0 +1,339 @@
+"""Tests for the autopilot family — crash recovery, retro, picker, override
+feedback, journal GC.
+
+Each test stubs `SHARED_JOURNAL` to a tmp path on every affected module so
+runs never touch the real ~/.claude-bug-bounty/hunt_journal.jsonl.
+
+These mirror the ad-hoc smoke tests I was running inline during development,
+so any regression on the TZ fix or on phase-timing logic will fail here
+instead of silently returning wrong row counts in production.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import pytest
+
+from argus import (
+    autopilot, retro, target_picker, override_feedback, journal_gc, digest,
+)
+from argus.stack_routing import resolve_phase_runtime
+
+
+ISO_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _iso(offset_s: float = 0.0) -> str:
+    return time.strftime(ISO_FMT, time.gmtime(time.time() - offset_s))
+
+
+def _write(path: Path, **fields) -> None:
+    path.open("a").write(json.dumps({"schema_version": 2, **fields}) + "\n")
+
+
+@pytest.fixture
+def journal(tmp_path, monkeypatch):
+    """Point every journal-reader at a fresh tmp JSONL."""
+    j = tmp_path / "hunt_journal.jsonl"
+    for mod in (autopilot, retro, target_picker,
+                override_feedback, journal_gc):
+        monkeypatch.setattr(mod, "SHARED_JOURNAL", j)
+    return j
+
+
+# ---------------------------------------------------------------------------
+# dead_end_classes  (TZ-sensitive — regressions here = broken retro)
+# ---------------------------------------------------------------------------
+
+def test_dead_end_classes_flags_class_with_no_wins(journal):
+    for _ in range(4):
+        _write(journal, ts=_iso(), target="t", severity="informational",
+               vuln_class="xss", technique="brain:claude")
+    assert autopilot.dead_end_classes("t") == {"xss"}
+
+
+def test_dead_end_classes_spares_class_with_any_win(journal):
+    for _ in range(4):
+        _write(journal, ts=_iso(), target="t", severity="informational",
+               vuln_class="xss", technique="brain:claude")
+    _write(journal, ts=_iso(), target="t", severity="high",
+           vuln_class="xss", technique="brain:claude")
+    assert "xss" not in autopilot.dead_end_classes("t")
+
+
+def test_dead_end_classes_respects_30d_window(journal):
+    for _ in range(4):
+        _write(journal, ts=_iso(offset_s=60 * 86400), target="t",
+               severity="informational", vuln_class="xss",
+               technique="brain:claude")
+    assert autopilot.dead_end_classes("t") == set()
+
+
+# ---------------------------------------------------------------------------
+# crashed_phases_for
+# ---------------------------------------------------------------------------
+
+def test_crashed_phase_detected_when_phase_start_overdue(journal):
+    # recon timeout = 900s; a 20-min-old phase-start with no end should flag.
+    _write(journal, ts=_iso(offset_s=20 * 60), target="t",
+           action="phase-start", technique="auto:recon")
+    assert autopilot.crashed_phases_for("t") == ["recon"]
+
+
+def test_crashed_phase_not_flagged_when_phase_still_within_timeout(journal):
+    # code-audit timeout = 1800s; 10 min old is still live.
+    _write(journal, ts=_iso(offset_s=10 * 60), target="t",
+           action="phase-start", technique="auto:code-audit")
+    assert "code-audit" not in autopilot.crashed_phases_for("t")
+
+
+def test_crashed_phase_cleared_when_later_end_exists(journal):
+    _write(journal, ts=_iso(offset_s=50 * 60), target="t",
+           action="phase-start", technique="auto:chain-build")
+    _write(journal, ts=_iso(offset_s=40 * 60), target="t",
+           action="phase-end", technique="auto:chain-build")
+    assert autopilot.crashed_phases_for("t") == []
+
+
+# ---------------------------------------------------------------------------
+# load_target_config
+# ---------------------------------------------------------------------------
+
+def test_load_target_config_round_trips(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    cfg_dir = home / ".argus" / "targets"
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / "h.toml").write_text(
+        'phases = ["recon", "code-audit"]\n'
+        "budget_s = 3600\n"
+        "max_findings = 10\n\n"
+        "[runtime_overrides]\n"
+        'code-audit = "claude"\n'
+    )
+    cfg = autopilot.load_target_config("h")
+    assert cfg["phases"] == ("recon", "code-audit")
+    assert cfg["budget_s"] == 3600
+    assert cfg["max_findings"] == 10
+    assert cfg["runtime_overrides"]["code-audit"] == "claude"
+
+
+def test_load_target_config_empty_for_missing_or_corrupt(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    monkeypatch.setattr(Path, "home", lambda: home)
+    (home / ".argus" / "targets").mkdir(parents=True)
+    (home / ".argus" / "targets" / "bad.toml").write_text("this is not [toml")
+    assert autopilot.load_target_config("nonexistent") == {}
+    assert autopilot.load_target_config("bad") == {}
+
+
+# ---------------------------------------------------------------------------
+# retro.compute
+# ---------------------------------------------------------------------------
+
+def test_retro_classifies_worked_and_dead(journal):
+    for _ in range(2):
+        _write(journal, ts=_iso(), target="t", severity="high",
+               vuln_class="ssti", technique="brain:claude")
+    for _ in range(4):
+        _write(journal, ts=_iso(), target="t", severity="informational",
+               vuln_class="xss", technique="brain:claude")
+    r = retro.compute("t")
+    assert r.total_wins == 2
+    assert r.total_attempts == 6
+    assert [c.vuln_class for c in r.worked] == ["ssti"]
+    assert [c.vuln_class for c in r.dead] == ["xss"]
+    assert "xss" not in r.try_next
+    assert "rce" in r.try_next or "ssrf" in r.try_next
+
+
+# ---------------------------------------------------------------------------
+# target_picker.rank
+# ---------------------------------------------------------------------------
+
+def test_picker_ranks_high_payout_above_cold_target(journal):
+    # hot: 2 highs in 1 pilot-hour
+    for _ in range(2):
+        _write(journal, ts=_iso(), target="hot", severity="high",
+               vuln_class="rce", technique="brain:claude")
+    _write(journal, ts=_iso(), target="hot", action="pilot-end",
+           duration_s=3600, technique="auto:pilot")
+    # cold: 4 informationals, same pilot time, no wins
+    for _ in range(4):
+        _write(journal, ts=_iso(), target="cold", severity="informational",
+               vuln_class="sqli", technique="brain:claude")
+    _write(journal, ts=_iso(), target="cold", action="pilot-end",
+           duration_s=3600, technique="auto:pilot")
+
+    ranked = target_picker.rank()
+    handles = [r.handle for r in ranked]
+    assert handles[0] == "hot"
+    assert "cold" in handles
+
+
+# ---------------------------------------------------------------------------
+# override_feedback.analyze
+# ---------------------------------------------------------------------------
+
+def test_override_feedback_classifies_pays_vs_not_helpful(journal):
+    now = time.time()
+
+    def write_override_block(target, token, win_in_window):
+        ts_o = time.strftime(ISO_FMT, time.gmtime(now))
+        _write(journal, ts=ts_o, target=target, action="runtime-override",
+               matched_token=token, runtime="claude", technique="auto:code-audit")
+        if win_in_window:
+            ts_w = time.strftime(ISO_FMT, time.gmtime(now + 60))
+            _write(journal, ts=ts_w, target=target, severity="high",
+                   vuln_class="ssti", technique="brain:claude")
+
+    for t in ("a", "b", "c"):
+        write_override_block(t, "rails", True)
+    for t in ("d", "e", "f"):
+        write_override_block(t, "go", False)
+
+    stats = {s.matched_token: s for s in override_feedback.analyze()}
+    assert stats["rails"].verdict == "pays"
+    assert stats["go"].verdict == "not-helpful"
+    assert ("go", "code-audit") in override_feedback.recommended_removals()
+
+
+# ---------------------------------------------------------------------------
+# journal_gc.run
+# ---------------------------------------------------------------------------
+
+def test_gc_keeps_medium_plus_and_tail_per_target(journal):
+    # 30 old informationals + 1 old high + 5 recent lows + 1 malformed
+    for _ in range(30):
+        _write(journal, ts=_iso(offset_s=120 * 86400), target="t1",
+               severity="informational", vuln_class="xss",
+               technique="brain:claude")
+    _write(journal, ts=_iso(offset_s=120 * 86400), target="t1",
+           severity="high", vuln_class="rce", technique="brain:codex")
+    for _ in range(5):
+        _write(journal, ts=_iso(offset_s=10 * 86400), target="t2",
+               severity="low", vuln_class="cors", technique="brain:lmstudio")
+    journal.open("a").write("this is not json\n")
+
+    res = journal_gc.run(before_days=90, keep_per_target=20, dry_run=False)
+    assert res.dropped > 0
+    survived = journal.read_text().splitlines()
+    assert any(json.loads(l).get("severity") == "high"
+               for l in survived if l.startswith("{"))
+    assert "this is not json" in survived
+
+
+def test_gc_dry_run_does_not_mutate_file(journal):
+    for _ in range(10):
+        _write(journal, ts=_iso(offset_s=120 * 86400), target="t",
+               severity="informational", vuln_class="x", technique="brain:c")
+    before = journal.read_text()
+    res = journal_gc.run(before_days=90, keep_per_target=5, dry_run=True)
+    after = journal.read_text()
+    assert res.dry_run is True
+    assert before == after
+
+
+# ---------------------------------------------------------------------------
+# stack_routing (no journal needed)
+# ---------------------------------------------------------------------------
+
+def test_stack_routing_longest_token_wins():
+    # 'rails' (5) should beat 'ruby' (4) when both present
+    runtime, token = resolve_phase_runtime("code-audit", {"ruby", "rails"})
+    assert runtime == "claude" and token == "rails"
+
+
+def test_stack_routing_returns_none_for_unknown_stack():
+    assert resolve_phase_runtime("code-audit", {"nonsense"}) == (None, None)
+
+
+def test_stack_routing_returns_none_for_phase_outside_rules():
+    assert resolve_phase_runtime("recon", {"django"}) == (None, None)
+
+
+# ---------------------------------------------------------------------------
+# digest.build + format_compact
+# ---------------------------------------------------------------------------
+
+def test_digest_format_compact_builds_block(journal):
+    _write(journal, ts=_iso(), target="alpha", severity="high",
+           vuln_class="ssti", technique="brain:claude")
+    rows = digest.build(limit=5)
+    block = digest.format_compact(rows, limit=5)
+    assert "## Current hunt landscape" in block
+    assert "alpha" in block
+
+
+def test_digest_format_compact_empty_rows_returns_empty_string():
+    assert digest.format_compact([], limit=5) == ""
+
+
+# ---------------------------------------------------------------------------
+# digest cache
+# ---------------------------------------------------------------------------
+
+def test_digest_cache_reuses_within_ttl(journal, tmp_path, monkeypatch):
+    monkeypatch.setattr(digest, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(digest, "CACHE_PATH", tmp_path / "cache" / "digest-compact.txt")
+    _write(journal, ts=_iso(), target="x", severity="high",
+           vuln_class="ssti", technique="brain:claude")
+    first = digest.compact_cached(limit=3)
+    # Second call should hit the cache — mutate the journal, expect same block.
+    _write(journal, ts=_iso(), target="y", severity="high",
+           vuln_class="rce", technique="brain:claude")
+    second = digest.compact_cached(limit=3)
+    assert first == second, "cache should serve stale block within TTL"
+    # Invalidate; next call picks up new handle.
+    digest.invalidate_cache()
+    third = digest.compact_cached(limit=3)
+    assert third != first
+    assert "y" in third
+
+
+def test_digest_cache_rebuilds_on_limit_change(journal, tmp_path, monkeypatch):
+    monkeypatch.setattr(digest, "CACHE_DIR", tmp_path / "cache")
+    monkeypatch.setattr(digest, "CACHE_PATH", tmp_path / "cache" / "digest-compact.txt")
+    _write(journal, ts=_iso(), target="x", severity="high",
+           vuln_class="ssti", technique="brain:claude")
+    a = digest.compact_cached(limit=3)
+    b = digest.compact_cached(limit=5)  # different limit → rebuild
+    # Same journal content, same handles, but the cache record now reflects limit=5.
+    # The block content may match (small journal), so we check cache metadata:
+    meta = (tmp_path / "cache" / "digest-compact.meta").read_text()
+    assert meta.strip().split()[1] == "5"
+
+
+# ---------------------------------------------------------------------------
+# journal_gc.check
+# ---------------------------------------------------------------------------
+
+def test_journal_check_flags_schema_mismatch_and_malformed(journal):
+    # Good row
+    _write(journal, ts=_iso(), target="t", severity="high",
+           vuln_class="ssti", technique="brain:claude")
+    # Schema 1 — flagged
+    journal.open("a").write(json.dumps({"schema_version": 1, "ts": _iso(),
+                                         "target": "t"}) + "\n")
+    # Malformed line
+    journal.open("a").write("{not json\n")
+    # Missing ts
+    journal.open("a").write(json.dumps({"schema_version": 2, "target": "t"}) + "\n")
+    res = journal_gc.check()
+    kinds = {i.kind for i in res.issues}
+    assert "schema-mismatch" in kinds
+    assert "malformed-json" in kinds
+    assert "missing-ts" in kinds
+    assert not res.clean
+
+
+def test_journal_check_clean_on_good_file(journal):
+    for _ in range(3):
+        _write(journal, ts=_iso(), target="t", severity="high",
+               vuln_class="ssti", technique="brain:claude")
+    res = journal_gc.check()
+    assert res.clean
+    assert res.scanned == 3

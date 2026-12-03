@@ -734,6 +734,111 @@ def test_user_commands_install_preserves_user_edits(tmp_path):
 
 
 # ---------------------------------------------------------------------------
+# session export
+# ---------------------------------------------------------------------------
+
+def test_session_export_renders_messages_and_journal_slice(tmp_path, journal):
+    from argus import session_export
+    _write(journal, ts=_iso(), target="mapbox", severity="high",
+           vuln_class="ssti", technique="brain:claude")
+    body = session_export.build(
+        session_id="abc12345", title="Test", created_ts=time.time() - 60,
+        mode="ai", backend="llama", profile="general",
+        system_prompt="You are argus.",
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "Hunt mapbox"},
+            {"role": "assistant", "content": "Here's the plan."},
+            {"role": "tool", "content": "search output line 1\nline 2"},
+        ],
+        journal_path=journal,
+    )
+    assert "# Session dossier" in body
+    assert "Hunt mapbox" in body
+    assert "Here's the plan." in body
+    assert "Journal slice during this session" in body
+    assert "mapbox" in body
+    # System prompt is hidden by default.
+    assert "You are argus." not in body
+
+
+def test_session_export_include_system_prompt(journal):
+    from argus import session_export
+    body = session_export.build(
+        session_id="x", title="", created_ts=time.time(), mode="ai",
+        backend="llama", profile="general",
+        system_prompt="You are argus.",
+        messages=[{"role": "user", "content": "hi"}],
+        journal_path=journal,
+        include_system_prompt=True,
+    )
+    assert "You are argus." in body
+
+
+def test_session_export_collapses_long_tool_output(journal):
+    from argus import session_export
+    body = session_export.build(
+        session_id="x", title="", created_ts=time.time(), mode="ai",
+        backend="llama", profile="general",
+        system_prompt="",
+        messages=[{"role": "tool", "content": "x" * 5000}],
+        journal_path=journal,
+    )
+    assert "[truncated]" in body
+
+
+# ---------------------------------------------------------------------------
+# evidence bucket
+# ---------------------------------------------------------------------------
+
+def test_evidence_create_bucket_writes_meta(tmp_path):
+    from argus import evidence
+    f = evidence.create_bucket("mapbox", severity="high", vuln_class="ssti",
+                                 title="Jinja2 SSTI", root=tmp_path)
+    assert f.bucket(tmp_path).exists()
+    meta = json.loads((f.bucket(tmp_path) / "meta.json").read_text())
+    assert meta["handle"] == "mapbox"
+    assert meta["severity"] == "high"
+    assert meta["vuln_class"] == "ssti"
+
+
+def test_evidence_capture_file_handles_dupe_names(tmp_path):
+    from argus import evidence
+    f = evidence.create_bucket("mapbox", root=tmp_path)
+    p1 = evidence.capture(f, "screenshot.png", b"\x89PNG...1", root=tmp_path)
+    p2 = evidence.capture(f, "screenshot.png", b"\x89PNG...2", root=tmp_path)
+    assert p1 != p2
+    assert p1.name == "screenshot.png"
+    assert p2.name == "screenshot-1.png"
+
+
+def test_evidence_list_for_handle_returns_all(tmp_path):
+    from argus import evidence
+    evidence.create_bucket("acme", title="first", root=tmp_path)
+    evidence.create_bucket("acme", title="second", root=tmp_path)
+    buckets = evidence.list_for_handle("acme", root=tmp_path)
+    assert len(buckets) == 2
+    titles = {b["title"] for b in buckets}
+    assert titles == {"first", "second"}
+
+
+def test_evidence_slugify_normalizes_handle(tmp_path):
+    from argus import evidence
+    f = evidence.create_bucket("Weird Handle!", root=tmp_path)
+    assert "weird-handle" in str(f.bucket(tmp_path))
+
+
+def test_evidence_report_section_renders_or_empty(tmp_path):
+    from argus import evidence
+    assert evidence.report_section("nobucket", root=tmp_path) == ""
+    evidence.create_bucket("real", severity="high", vuln_class="rce",
+                             title="Real finding", root=tmp_path)
+    section = evidence.report_section("real", root=tmp_path)
+    assert "## Evidence" in section
+    assert "rce" in section
+
+
+# ---------------------------------------------------------------------------
 # undo journal
 # ---------------------------------------------------------------------------
 

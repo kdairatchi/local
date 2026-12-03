@@ -49,6 +49,9 @@ COMMANDS = {
     "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
     "revert": "roll back the last file-mutating tool call (write_file / edit_file)",
     "commands": "list user-authored slash commands: /commands  ·  /commands install  (copy starter pack)",
+    "export": "dump the current session as markdown: /export [--out path] [--with-system-prompt]",
+    "share": "write a session dossier into ~/.argus/share and copy its file:// URL to the clipboard",
+    "evidence": "PoC evidence bucket: /evidence capture <handle> --name <file> --from last-bbcli [--severity sev] [--vuln-class vc] [--title ...] · /evidence list <handle>",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -82,6 +85,9 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
     ("AI mode · tool recovery",
      ["revert"],
      "Undo the last file-mutating tool call."),
+    ("Both modes · session export + evidence",
+     ["export", "share", "evidence"],
+     "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · settings",
      ["mode", "model", "settings", "profile", "effort"],
      "Flip between modes, swap model / profile, see live config."),
@@ -600,6 +606,138 @@ def _handle_mcp(arg: str, console: Console) -> None:
         console.print(f"    [accent]{t.get('name'):24}[/] [muted]{desc}[/]")
 
 
+def _handle_export(agent: Agent, arg: str, console: Console) -> None:
+    """/export [--out path] [--with-system-prompt]
+    Dump the current session as a markdown dossier."""
+    import shlex
+    from argus import session_export
+    tokens = shlex.split(arg) if arg else []
+    out_path: Path | None = None
+    include_sys = False
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--out" and i + 1 < len(tokens):
+            out_path = Path(tokens[i + 1]).expanduser(); i += 2; continue
+        if t == "--with-system-prompt":
+            include_sys = True; i += 1; continue
+        console.print(f"  [err]Unknown /export flag {t!r}[/]")
+        return
+    if out_path is None:
+        import time as _t
+        stamp = _t.strftime("%Y%m%d-%H%M%S", _t.gmtime())
+        out_path = Path.cwd() / f"argus-session-{stamp}.md"
+    try:
+        res = session_export.export_to(agent, out_path,
+                                         include_system_prompt=include_sys)
+    except OSError as e:
+        console.print(f"  [err]Could not write {out_path}: {e}[/]")
+        return
+    console.print(f"  [ok]Exported[/] {res.path} "
+                  f"[muted]({res.size_bytes:,} bytes · {res.messages} messages)[/]")
+
+
+def _handle_share(agent: Agent, arg: str, console: Console) -> None:
+    """/share [--with-system-prompt]
+    Write a dossier into ~/.argus/share/ and copy its file:// URL to the
+    clipboard if xclip/pbcopy/wl-copy is available."""
+    import shlex
+    from argus import session_export
+    tokens = shlex.split(arg) if arg else []
+    include_sys = "--with-system-prompt" in tokens
+    res = session_export.share(agent, include_system_prompt=include_sys)
+    url = f"file://{res.path}"
+    console.print(f"  [ok]Shared[/] {url}")
+    console.print(f"  [muted]{res.size_bytes:,} bytes · {res.messages} messages"
+                  + (f" · copied to clipboard" if res.clipboard_updated else "")
+                  + "[/]")
+
+
+def _handle_evidence(agent: Agent, arg: str, console: Console) -> None:
+    """/evidence <subcommand>
+       capture <handle> --name <file> [--from last-bbcli] [--severity sev]
+                        [--vuln-class vc] [--title ...]
+         Stash evidence into ~/.argus/evidence/<handle>/<finding-id>/.
+         --from last-bbcli uses the last bbcli ring-buffer output as the
+         file payload (handy for proving a bbcli dedup run or a hunt
+         phase's finding).
+       list <handle>
+         Print every bucket for the handle, newest first.
+    """
+    import shlex
+    from argus import evidence, cross_mode
+    tokens = shlex.split(arg) if arg else []
+    if not tokens or tokens[0] not in ("capture", "list"):
+        console.print("  [err]Usage: /evidence capture <handle> --name <file> [...] · "
+                      "/evidence list <handle>[/]")
+        return
+    if tokens[0] == "list":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /evidence list <handle>[/]")
+            return
+        buckets = evidence.list_for_handle(tokens[1])
+        if not buckets:
+            console.print(f"  [muted]No evidence for {tokens[1]!r} yet.[/]")
+            return
+        t = Table(box=None, padding=(0, 2))
+        t.add_column("id", style="accent"); t.add_column("sev", style="muted")
+        t.add_column("class", style="muted"); t.add_column("title", style="muted")
+        t.add_column("files", style="muted")
+        for b in buckets:
+            t.add_row(b.get("finding_id", "?"), b.get("severity", ""),
+                      b.get("vuln_class", ""), (b.get("title", "") or "")[:40],
+                      ", ".join(b.get("_files", []))[:60])
+        console.print(Padding(t, (0, 0, 0, 2)))
+        return
+    # capture
+    if len(tokens) < 2:
+        console.print("  [err]Usage: /evidence capture <handle> --name <file> [...][/]")
+        return
+    handle = tokens[1]
+    name: str | None = None
+    source: str | None = None
+    severity = "medium"
+    vuln_class = ""
+    title = ""
+    i = 2
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--name" and i + 1 < len(tokens):
+            name = tokens[i + 1]; i += 2; continue
+        if t == "--from" and i + 1 < len(tokens):
+            source = tokens[i + 1]; i += 2; continue
+        if t == "--severity" and i + 1 < len(tokens):
+            severity = tokens[i + 1]; i += 2; continue
+        if t == "--vuln-class" and i + 1 < len(tokens):
+            vuln_class = tokens[i + 1]; i += 2; continue
+        if t == "--title" and i + 1 < len(tokens):
+            title = tokens[i + 1]; i += 2; continue
+        console.print(f"  [err]Unknown /evidence capture flag {t!r}[/]")
+        return
+    if name is None:
+        console.print("  [err]/evidence capture requires --name <filename>[/]")
+        return
+    # Resolve payload source.
+    payload: bytes | str
+    if source == "last-bbcli":
+        entries = cross_mode.recent(1)
+        if not entries:
+            console.print("  [muted]No bbcli output captured this session yet.[/]")
+            return
+        payload = entries[-1].output
+    elif source is None:
+        console.print("  [err]/evidence capture requires --from last-bbcli (more sources TBD)[/]")
+        return
+    else:
+        console.print(f"  [err]Unknown source {source!r}  — only last-bbcli supported today[/]")
+        return
+    f = evidence.create_bucket(handle, severity=severity, vuln_class=vuln_class,
+                                 title=title)
+    written = evidence.capture(f, name, payload)
+    console.print(f"  [ok]Captured[/] [accent]{written}[/] "
+                  f"[muted]— bucket={f.bucket()}[/]")
+
+
 def _handle_revert(agent: Agent, console: Console) -> None:
     """/revert — roll back the last file-mutating tool call (write_file /
     edit_file). Backups live under ~/.argus/undo/<session>/ until they're
@@ -1019,6 +1157,14 @@ def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
         except Exception as _e:
             # Never block a written report on retro computation; just note it.
             body = body + f"\n\n<!-- retro section skipped: {type(_e).__name__} -->\n"
+        # Attach evidence buckets (if any exist for this handle).
+        try:
+            from argus.evidence import report_section as _ev_section
+            ev = _ev_section(handle)
+            if ev:
+                body = body + "\n\n" + ev
+        except Exception:
+            pass
         try:
             out.write_text(body)
         except OSError as e:
@@ -1816,6 +1962,12 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_revert(agent, console)
     elif cmd == "commands":
         _handle_commands_list(arg, console)
+    elif cmd == "export":
+        _handle_export(agent, arg, console)
+    elif cmd == "share":
+        _handle_share(agent, arg, console)
+    elif cmd == "evidence":
+        _handle_evidence(agent, arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")

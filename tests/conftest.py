@@ -57,7 +57,7 @@ def workdir(tmp_path, monkeypatch) -> Path:
 
 
 @pytest.fixture
-def make_agent(workdir):
+def make_agent(workdir, monkeypatch):
     def make(responses, answers=None, **cfg_kw):
         cfg_kw.setdefault("shared_skill_dirs", [])
         cfg_kw.setdefault("kv_dir", str(workdir / "kv"))
@@ -66,6 +66,14 @@ def make_agent(workdir):
         # Tests that need it can pass digest_in_context=True explicitly.
         cfg_kw.setdefault("digest_in_context", False)
         cfg = Config(home_dir=workdir / "home", **cfg_kw)
+        # Exclude the argus package's own skills from discovery so a new
+        # SKILL.md written during this project's development doesn't bloat
+        # the system prompt past a tight test soft_limit. Agent-shape tests
+        # need a predictable prompt size.
+        monkeypatch.setattr(
+            type(cfg), "skills_dirs",
+            property(lambda self: [workdir / "skills"]),
+        )
         answers = list(answers or [])
         perms = Permissions(cfg.auto_allow, lambda name, args: answers.pop(0) if answers else "n")
         client = FakeClient(responses)

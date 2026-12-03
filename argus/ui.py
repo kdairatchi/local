@@ -361,6 +361,11 @@ class TerminalUI:
             self.console.print(Padding(Text(preview + (f"\n… {n - 8} more lines" if n > 8 else ""),
                                             style="diff.add"), (0, 0, 0, 4)))
 
+    def tool_note(self, msg: str) -> None:
+        """Side-channel line for hooks and other annotations attached to a
+        tool call — same indent as tool output, but marked distinctly."""
+        self.console.print(f"    [muted]⚑ {escape(msg)}[/]")
+
     def tool_done(self, name: str, result: ToolResult) -> None:
         lines = result.text.rstrip().splitlines() or ["(no output)"]
         style = "muted" if result.ok else "err"

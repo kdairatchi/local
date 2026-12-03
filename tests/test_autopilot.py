@@ -546,6 +546,122 @@ def test_journal_cli_pick_json(journal, capsys):
     assert "[" in out or "no ranked handles" in out
 
 
+# ---------------------------------------------------------------------------
+# hooks
+# ---------------------------------------------------------------------------
+
+def test_hooks_missing_file_is_safe(tmp_path, monkeypatch):
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", tmp_path / "nothing.toml")
+    mgr = HookManager()
+    assert mgr.enabled() is False
+    # Firing an event on a missing file is a no-op.
+    assert mgr.fire("session_start", {}) == []
+
+
+def test_hooks_corrupt_toml_is_safe(tmp_path, monkeypatch):
+    p = tmp_path / "hooks.toml"
+    p.write_text("not toml at all {{{")
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", p)
+    mgr = HookManager()
+    assert mgr.enabled() is False
+
+
+def test_hooks_fire_post_tool_use(tmp_path, monkeypatch):
+    p = tmp_path / "hooks.toml"
+    sink = tmp_path / "trace.txt"
+    p.write_text(f"""
+[[post_tool_use]]
+match = "rscan"
+command = "echo fired >> {sink}"
+""")
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", p)
+    mgr = HookManager()
+    assert mgr.enabled()
+    runs = mgr.post_tool_use("rscan", {"args": ["example.com"]})
+    assert len(runs) == 1
+    assert runs[0].exit_code == 0
+    assert sink.read_text().strip() == "fired"
+
+
+def test_hooks_match_filter_excludes_non_matching(tmp_path, monkeypatch):
+    p = tmp_path / "hooks.toml"
+    sink = tmp_path / "trace.txt"
+    p.write_text(f"""
+[[post_tool_use]]
+match = "rscan"
+command = "echo should_not_fire >> {sink}"
+""")
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", p)
+    mgr = HookManager()
+    mgr.post_tool_use("bbcli", {})
+    assert not sink.exists()
+
+
+def test_hooks_variable_substitution(tmp_path, monkeypatch):
+    p = tmp_path / "hooks.toml"
+    sink = tmp_path / "trace.txt"
+    p.write_text(f"""
+[[pilot_start]]
+command = "echo target={{target}} budget={{budget_s}} >> {sink}"
+""")
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", p)
+    mgr = HookManager()
+    mgr.fire("pilot_start", {"target": "mapbox", "budget_s": 3600})
+    body = sink.read_text().strip()
+    assert "target=mapbox" in body
+    assert "budget=3600" in body
+
+
+def test_hooks_pre_tool_use_blocks_on_nonzero(tmp_path, monkeypatch):
+    p = tmp_path / "hooks.toml"
+    p.write_text(f"""
+[[pre_tool_use]]
+match = "bbcli"
+command = "false"
+on_nonzero = "block"
+""")
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", p)
+    mgr = HookManager()
+    runs, blocked = mgr.pre_tool_use("bbcli", {"subcommand": "scope"})
+    assert blocked is True
+    assert runs[0].exit_code != 0
+
+
+def test_hooks_pre_tool_use_warns_but_does_not_block(tmp_path, monkeypatch):
+    p = tmp_path / "hooks.toml"
+    p.write_text(f"""
+[[pre_tool_use]]
+match = "bbcli"
+command = "false"
+on_nonzero = "warn"
+""")
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", p)
+    mgr = HookManager()
+    runs, blocked = mgr.pre_tool_use("bbcli", {"subcommand": "scope"})
+    assert blocked is False
+
+
+def test_hooks_timeout_recorded_as_124(tmp_path, monkeypatch):
+    p = tmp_path / "hooks.toml"
+    p.write_text(f"""
+[[pilot_end]]
+command = "sleep 5"
+timeout_s = 0.1
+""")
+    from argus.hooks import HookManager
+    monkeypatch.setattr("argus.hooks.HOOKS_PATH", p)
+    mgr = HookManager()
+    runs = mgr.fire("pilot_end", {})
+    assert runs[0].exit_code == 124
+
+
 def test_rscan_and_last_bbcli_tools_registered():
     from argus.tools.registry import all_tools
     tools = all_tools()

@@ -139,6 +139,11 @@ class Agent:
         # shells out to bbcli). __main__ reads this to decide dispatch, and
         # persists it across session resume via to_dict/from_dict.
         self.mode = cfg.mode
+        # Hook manager — reads ~/.argus/hooks.toml at construction and fires
+        # shell commands around tool dispatch and lifecycle events. Empty by
+        # default (file missing = no hooks fire).
+        from argus.hooks import HookManager
+        self.hooks = HookManager()
         self.store = SessionStore(cfg.sessions_dir)
         # None = unknown until the first save; False once the server says unsupported.
         self.kv_enabled: bool | None = None if cfg.kv_cache else False
@@ -172,6 +177,14 @@ class Agent:
         self.conv.pending_tokens = estimate_tokens(self.conv.system_prompt) + \
             estimate_tokens(json.dumps(self.tool_schemas))
         self._kv_saved_len = 0
+        # session_start hook — fire once per session. Handy for `argus-journal
+        # check` on open, auto-pull of fresh scope, or a "good morning" ping.
+        try:
+            self.hooks.fire("session_start", {"session_id": self.session_id,
+                                                "mode": self.mode,
+                                                "profile": self.profile.name})
+        except Exception:
+            pass  # hooks are quality-of-life, never fatal to the session
         self._open_engagement()
 
     def _open_engagement(self) -> None:
@@ -346,8 +359,21 @@ class Agent:
                 self.ui.tool_start(name, args)
                 if not self.permissions.check(tool, args):
                     return ToolResult("The user denied this tool call.", False), True
+                # pre_tool_use hooks — a block-exit hook refuses the call.
+                hooks = getattr(self, "hooks", None)
+                if hooks is not None:
+                    runs, blocked = hooks.pre_tool_use(name, args)
+                    for r in runs:
+                        if r.exit_code != 0:
+                            self.ui.tool_note(f"pre-hook {r.command!r} exit={r.exit_code}: {r.stdout_tail}")
+                    if blocked:
+                        return ToolResult(
+                            f"Blocked by pre_tool_use hook (exit non-zero, on_nonzero=block).",
+                            False), True
                 with self.ui.tool_running(name):
                     result = dispatch(self.tools, self.ctx, name, raw)
+                if hooks is not None:
+                    hooks.post_tool_use(name, args, exit_code=0 if result.ok else 1)
         else:
             with self.ui.tool_running(name):
                 result = dispatch(self.tools, self.ctx, name, raw)

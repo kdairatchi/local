@@ -348,6 +348,18 @@ class Pilot:
     def _run(self) -> None:
         self.on_event(f"pilot starting: target={self.state.target} phases={self.state.phases}")
 
+        # pilot_start hook — run arbitrary shell before any phase. Common use:
+        # `argus-journal retro {target} > ~/.argus/retros/{target}.json`.
+        try:
+            from argus.hooks import HookManager
+            HookManager().fire("pilot_start", {
+                "target": self.state.target,
+                "phases": ",".join(self.state.phases),
+                "budget_s": self.state.budget_s,
+            })
+        except Exception:
+            pass
+
         # Preflight.
         err = self._preflight()
         if err:
@@ -416,6 +428,19 @@ class Pilot:
         try:
             from argus.digest import invalidate_cache
             invalidate_cache()
+        except Exception:
+            pass
+        # pilot_end hook — run arbitrary shell at completion. Common uses:
+        # ship the retro to Slack, archive the journal slice, kick off a
+        # downstream workflow for the next target.
+        try:
+            from argus.hooks import HookManager
+            HookManager().fire("pilot_end", {
+                "target": self.state.target,
+                "findings": self.state.findings_seen,
+                "duration_s": round(self.state.elapsed_s(), 1),
+                "reason_stopped": self.state.reason_stopped or "",
+            })
         except Exception:
             pass
         self.on_event(f"pilot done: {self.state.summary()}")

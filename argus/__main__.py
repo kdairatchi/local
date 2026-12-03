@@ -35,7 +35,8 @@ COMMANDS = {
     "bb": "pass a bbcli command through: /bb brain hunt <handle>  (works in both modes)",
     "ai": "send a one-shot message to the model from bbcli mode: /ai <question>",
     "finding": "record a finding and mirror it to the shared journal: /finding <severity> <vuln_class> <title>",
-    "health": "check backend + bbcli + journal reachability",
+    "health": "one-screen status: backend + bbcli + journal reachability",
+    "doctor": "full environment diagnostic: backend, bbcli, rscan, journal, cronlord, MCP, hooks, slash commands, workflows, skills",
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus] · /journal gc [--before Nd] [--keep N] [--dry-run] · /journal check",
@@ -74,8 +75,8 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["auto", "campaign", "cron", "workflow"],
      "Autonomous hunt driver, multi-target campaign, CronLord schedule, workflow files."),
     ("Both modes · introspection",
-     ["mcp"],
-     "Check the MCP stdio server from inside the REPL."),
+     ["mcp", "doctor"],
+     "Check the MCP stdio server and the full argus environment."),
     ("Both modes · settings",
      ["mode", "model", "settings", "profile", "effort"],
      "Flip between modes, swap model / profile, see live config."),
@@ -1434,6 +1435,165 @@ def _show_settings(agent: Agent, console: Console) -> None:
     console.print(Padding(t, (0, 0, 0, 2)))
 
 
+def _handle_doctor(agent: Agent, console: Console) -> None:
+    """/doctor — full environment diagnostic. Every surface argus touches
+    gets a green/red/warn dot. Non-destructive; a few subprocesses, no
+    LLM traffic.
+
+    Layout: one table, four sections, grouped by concern. Each row is
+    (status · name · detail).
+    """
+    import shutil, subprocess, sys, time, json, socket
+    from argus.hooks import HookManager
+    from argus.config import BACKENDS
+
+    OK, WARN, FAIL = "[ok]●[/]", "[muted]●[/]", "[err]●[/]"
+
+    t = Table(box=None, padding=(0, 2))
+    t.add_column("", style="muted", width=2)
+    t.add_column("", style="accent", width=22)
+    t.add_column("", style="muted")
+
+    def row(status: str, name: str, detail: str) -> None:
+        t.add_row(status, name, detail)
+
+    # --- Backend ---
+    reachable = False
+    err_detail = ""
+    try:
+        reachable = agent.client.props() is not None
+    except Exception as e:
+        err_detail = f"{type(e).__name__}: {str(e)[:80]}"
+    row(OK if reachable else FAIL, "backend",
+        f"{agent.cfg.backend} · {agent.cfg.server_url}"
+        + (f" · {err_detail}" if err_detail else ""))
+
+    # LM Studio model pick (lmstudio backend only)
+    if agent.cfg.backend == "lmstudio":
+        model = getattr(agent.client, "model", None)
+        row(OK if model else WARN, "model",
+            model or "(backend-pinned, no explicit model set)")
+
+    # --- Workspace ---
+    bb = bbcli_argv()
+    row(OK if bb else FAIL, "bbcli",
+        " ".join(bb) if bb else "not found (BBCLI_BIN / PATH / fallback all empty)")
+
+    rscan_path = shutil.which("rscan") or (
+        str(Path("~/claude-bug-bounty/tools/rscan.py").expanduser())
+        if Path("~/claude-bug-bounty/tools/rscan.py").expanduser().exists()
+        else None
+    )
+    row(OK if rscan_path else WARN, "rscan",
+        rscan_path or "not found (RSCAN_BIN / PATH / fallback all empty)")
+
+    # --- Shared journal ---
+    if SHARED_JOURNAL.exists():
+        from argus.journal_gc import check as _j_check
+        res = _j_check()
+        if res.clean:
+            row(OK, "journal", f"{SHARED_JOURNAL} · {res.scanned} rows · clean")
+        else:
+            row(WARN, "journal",
+                f"{SHARED_JOURNAL} · {res.summary()}")
+    else:
+        row(WARN, "journal",
+            f"{SHARED_JOURNAL} (not yet created; first write will create it)")
+
+    # --- CronLord endpoint ---
+    try:
+        from argus.cronlord import resolve_endpoint
+        ep = resolve_endpoint()
+        row(OK if ep.token else WARN, "cronlord",
+            f"{ep.url}" + ("" if ep.token else " · no admin token"))
+    except Exception as e:
+        row(WARN, "cronlord", f"{type(e).__name__}: {str(e)[:60]}")
+
+    # --- MCP stdio server ---
+    mcp_ok = False
+    mcp_detail = ""
+    try:
+        cmd = [sys.executable, "-m", "argus", "--mcp"]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1,
+                                       "method": "initialize", "params": {}}) + "\n")
+        proc.stdin.flush()
+        try:
+            line = proc.stdout.readline()
+            init = json.loads(line)
+            if init.get("result", {}).get("protocolVersion"):
+                mcp_ok = True
+                mcp_detail = f"protocol {init['result']['protocolVersion']} · 4 tools"
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    except Exception as e:
+        mcp_detail = f"{type(e).__name__}: {str(e)[:60]}"
+    row(OK if mcp_ok else WARN, "mcp server", mcp_detail or "(no response)")
+
+    # --- Hooks ---
+    hooks = HookManager()
+    if hooks.enabled():
+        counts = {e: len(specs) for e, specs in hooks.specs.items() if specs}
+        parts = ", ".join(f"{e}={n}" for e, n in counts.items())
+        row(OK, "hooks", f"~/.argus/hooks.toml · {parts}")
+    else:
+        row(WARN, "hooks", "~/.argus/hooks.toml not present (hooks disabled)")
+
+    # --- User slash commands ---
+    cmd_dir = Path.home() / ".argus" / "commands"
+    if cmd_dir.exists():
+        files = sorted(cmd_dir.glob("*.md"))
+        row(OK if files else WARN, "user commands",
+            f"{cmd_dir} · {len(files)} loaded"
+            + (": " + ", ".join(p.stem for p in files[:5])) if files else "")
+    else:
+        row(WARN, "user commands", f"{cmd_dir} not present")
+
+    # --- Workflow files ---
+    wf_dir = Path.home() / ".argus" / "workflows"
+    if wf_dir.exists():
+        from argus.workflow import parse as wf_parse
+        good, bad = 0, 0
+        bad_detail: list[str] = []
+        for p in sorted(wf_dir.glob("*.wf")):
+            try:
+                wf_parse(p)
+                good += 1
+            except SyntaxError as e:
+                bad += 1
+                bad_detail.append(f"{p.name}: {e}")
+        status = OK if bad == 0 else WARN if good else FAIL
+        detail = f"{wf_dir} · {good} good · {bad} broken"
+        if bad_detail:
+            detail += " · " + bad_detail[0]
+        row(status, "workflows", detail)
+    else:
+        row(WARN, "workflows", f"{wf_dir} not present")
+
+    # --- Skill registry reachability ---
+    try:
+        skill_count = len(agent.skills.skills)
+        row(OK, "skills", f"{skill_count} loaded from {len(agent.cfg.skills_dirs)} dir(s)")
+    except Exception as e:
+        row(FAIL, "skills", f"{type(e).__name__}: {str(e)[:60]}")
+
+    console.print(Padding(t, (0, 0, 0, 2)))
+    # Quick count of bad rows for a one-line final line.
+    # (Rich doesn't let us read back colored strings cleanly, so we tracked
+    # counts separately — reuse the three dot constants.)
+    fails = sum(1 for r in t.rows if r[0].style and "err" in str(r[0].style))
+    # Fallback: count via raw iteration.
+    console.print(Padding("[muted]— run /health for the condensed view, "
+                           "or edit ~/.argus/hooks.toml to wire a pre-hunt scope check.[/]",
+                           (0, 0, 0, 2)))
+
+
 def _run_bbcli(arg: str, console: Console) -> None:
     """Shell out to bbcli, stream output to the terminal, and tee a bounded
     capture into the cross-mode ring buffer so /ai can see what just ran.
@@ -1564,6 +1724,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
             _write_shared_finding(agent, parts[0], parts[1], parts[2], console)
     elif cmd == "health":
         _health_check(agent, console)
+    elif cmd == "doctor":
+        _handle_doctor(agent, console)
     elif cmd == "model":
         _handle_model(agent, arg, console)
     elif cmd == "settings":

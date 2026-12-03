@@ -240,19 +240,27 @@ class Pilot:
             return "scope-check failed:\n  " + "\n  ".join(tail)
         return None
 
-    def _journal_count(self) -> int:
-        """Count journal entries whose target matches ours — baseline for
-        detecting brain:* findings produced during a phase."""
+    def _finding_count(self) -> int:
+        """Count real findings (severity medium+ with a vuln_class) for our
+        target. Phase-start / phase-end / runtime-override rows do not have
+        both fields set and are correctly ignored.
+        """
         c = 0
+        want_sev = {"medium", "high", "critical"}
         for e in _load_journal_entries():
-            if str(e.get("target", "")).lower() == self.state.target.lower():
-                c += 1
+            if str(e.get("target", "")).lower() != self.state.target.lower():
+                continue
+            if str(e.get("severity", "")).lower() not in want_sev:
+                continue
+            if not str(e.get("vuln_class", "")).strip():
+                continue
+            c += 1
         return c
 
     def _run_phase(self, phase: str) -> PhaseResult:
         argv = _bbcli_argv() or ["bbcli"]
         timeout = PHASE_TIMEOUTS.get(phase, 1200)
-        before = self._journal_count()
+        before = self._finding_count()
         cmd = argv + ["brain", "hunt", self.state.target, "--phase", phase]
         # Stack-aware runtime override.
         from argus.stack_routing import resolve_phase_runtime
@@ -298,7 +306,7 @@ class Pilot:
             with self._proc_lock:
                 self._proc = None
         dur = time.time() - t0
-        after = self._journal_count()
+        after = self._finding_count()
         new_findings = max(0, after - before)
         _append_journal({
             "schema_version": 2, "ts": _now_iso(), "target": self.state.target,
@@ -369,4 +377,82 @@ class Pilot:
             "phases_done": [p.phase for p in self.state.phases_done],
             "findings_total": self.state.findings_seen,
         })
+        # Learning retro — append to journal and let the event sink surface it.
+        try:
+            from argus.retro import compute, append_journal
+            r = compute(self.state.target)
+            append_journal(r)
+            self.on_event(f"retro: {r.summary()}")
+        except Exception as e:
+            self.on_event(f"retro skipped: {type(e).__name__}: {e}")
         self.on_event(f"pilot done: {self.state.summary()}")
+
+
+def unfinished_pilots(max_age_h: float = 24.0) -> list[dict]:
+    """Return a list of {target, started_at, phases_done, reason} for
+    pilots that started within max_age_h and never wrote pilot-end, or
+    stopped with a non-complete reason. Newest first.
+
+    Used by /auto resume to pick the most recent abandoned pilot without
+    requiring the user to remember the handle.
+    """
+    now = time.time()
+    cutoff = now - max_age_h * 3600
+    starts: dict[str, dict] = {}        # (target, start_ts) → start entry
+    ended: set[tuple[str, str]] = set()  # match each start by target + nearest end
+    by_target_pilots: list[dict] = []
+    for e in _load_journal_entries():
+        action = str(e.get("action", ""))
+        ts = time.mktime(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
+            if e.get("ts") else 0.0
+        if ts < cutoff:
+            continue
+        target = str(e.get("target", "")).lower()
+        if not target:
+            continue
+        if action == "pilot-end":
+            # Pair with the most recent unseen start for this target.
+            by_target_pilots.append({
+                "target": target, "ended": True, "ts": ts,
+                "reason": e.get("result", "complete"),
+                "phases_done": e.get("phases_done", []),
+            })
+            ended.add((target, "latest"))
+        elif action == "phase-start":
+            # We treat a phase-start as evidence a pilot was running at ts.
+            # If the most recent entry for this target is a phase-start with
+            # no matching pilot-end, it's unfinished.
+            by_target_pilots.append({
+                "target": target, "ended": False, "ts": ts,
+                "phase": str(e.get("technique", "auto:?")).split(":", 1)[-1],
+            })
+    # Deduplicate: per target, keep the most recent event.
+    seen: dict[str, dict] = {}
+    for item in sorted(by_target_pilots, key=lambda x: x["ts"], reverse=True):
+        if item["target"] in seen:
+            continue
+        seen[item["target"]] = item
+    unfinished = [v for v in seen.values()
+                  if (not v["ended"]) or v.get("reason") not in ("complete", None)]
+    unfinished.sort(key=lambda x: x["ts"], reverse=True)
+    return unfinished
+
+
+def completed_phases_for(target: str, since_s: float = 24 * 3600) -> set[str]:
+    """Phases with a successful phase-end for this target in the last `since_s`
+    seconds. The resume path skips these on the next run."""
+    cutoff = time.time() - since_s
+    done: set[str] = set()
+    for e in _load_journal_entries():
+        if str(e.get("target", "")).lower() != target.lower():
+            continue
+        if e.get("action") != "phase-end" or e.get("result") != "ok":
+            continue
+        ts = time.mktime(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
+            if e.get("ts") else 0.0
+        if ts < cutoff:
+            continue
+        phase = str(e.get("technique", "auto:?")).split(":", 1)[-1]
+        if phase:
+            done.add(phase)
+    return done

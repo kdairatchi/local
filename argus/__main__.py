@@ -39,7 +39,7 @@ COMMANDS = {
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus]",
-    "auto": "autonomous hunt pilot: /auto <handle> [--phases a,b] [--budget 1800] [--max-findings 5] [--dry-run] · /auto status · /auto stop",
+    "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] · /auto retro <handle>",
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
     "cron": "register an autopilot run in CronLord: /cron <handle> <schedule> [--budget N] [--max-findings N] · /cron health",
     "new": "start a new session (the current one stays saved)",
@@ -388,6 +388,60 @@ def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
             return
         pilot.stop(reason="user")
         console.print("  [muted]Stop requested — current phase will be killed.[/]")
+        return
+
+    if head == "retro":
+        from argus.retro import compute
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /auto retro <handle>[/]")
+            return
+        r = compute(tokens[1])
+        if r.total_attempts == 0:
+            console.print(f"  [muted]No journal entries for {tokens[1]!r} in the last 30 days.[/]")
+            return
+        console.print(f"  [accent]retro {r.target}[/] [muted]({r.total_wins}/{r.total_attempts} wins)[/]")
+        t = Table(box=None, padding=(0, 2))
+        t.add_column("bucket", style="muted"); t.add_column("classes", style="accent")
+        t.add_row("worked", ", ".join(c.vuln_class for c in r.worked) or "(none)")
+        t.add_row("dead",   ", ".join(c.vuln_class for c in r.dead) or "(none)")
+        t.add_row("try next", ", ".join(r.try_next) or "(none)")
+        if r.dupes:
+            t.add_row("dupes (bbcli)", ", ".join(r.dupes))
+        if r.phase_errors:
+            t.add_row("phase errors", ", ".join(f"{p}×{c}" for p, c in r.phase_errors))
+        console.print(Padding(t, (0, 0, 0, 2)))
+        return
+
+    if head == "resume":
+        from argus.autopilot import unfinished_pilots, completed_phases_for, Pilot, DEFAULT_PHASES
+        candidates = unfinished_pilots(max_age_h=24)
+        if not candidates:
+            console.print("  [muted]No unfinished pilots in the last 24h.[/]")
+            return
+        handle = tokens[1] if len(tokens) > 1 else candidates[0]["target"]
+        match = next((c for c in candidates if c["target"] == handle.lower()), None)
+        if not match:
+            console.print(f"  [err]No unfinished pilot for {handle!r}[/]")
+            console.print("  [muted]Recent unfinished: " +
+                          ", ".join(c["target"] for c in candidates[:5]) + "[/]")
+            return
+        existing = getattr(agent, "pilot", None)
+        if existing and existing.is_running():
+            console.print("  [err]Pilot already running — /auto stop first.[/]")
+            return
+        done = completed_phases_for(handle)
+        remaining = tuple(p for p in DEFAULT_PHASES if p not in done)
+        if not remaining:
+            console.print(f"  [muted]All default phases already completed for {handle!r}; nothing to resume.[/]")
+            return
+        def _event(msg: str) -> None:
+            console.print(f"  [muted][auto][/] {msg}")
+        pilot = Pilot(handle, phases=remaining, on_event=_event)
+        agent.pilot = pilot
+        console.print(f"  [ok]Resuming[/] [accent]{handle}[/] "
+                      f"[muted]— skipping completed phases: {', '.join(sorted(done)) or 'none'} · "
+                      f"running: {', '.join(remaining)}[/]")
+        pilot.start()
         return
 
     # Start.

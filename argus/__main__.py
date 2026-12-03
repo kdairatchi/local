@@ -23,7 +23,7 @@ from rich.text import Text
 
 from argus import __version__
 from argus.agent import Agent
-from argus.client import LlamaClient, ServerError
+from argus.client import LlamaClient, LMStudioClient, ServerError
 from argus.config import EFFORT_LEVELS, load_config
 from argus.permissions import Permissions
 from argus.profiles import PROFILES, get_profile
@@ -324,7 +324,9 @@ def main() -> None:
                     help="continue the most recent session in this folder")
     ap.add_argument("-r", "--resume", nargs="?", const="", metavar="ID",
                     help="resume a session by id/number, or pick from a list")
-    ap.add_argument("--url", help="llama-server URL (default from config)")
+    ap.add_argument("--url", help="backend URL (default from config)")
+    ap.add_argument("--backend", choices=("llama", "lmstudio"),
+                    help="which backend to drive (default from config)")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")
@@ -332,6 +334,15 @@ def main() -> None:
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    # --backend has to apply BEFORE --url, otherwise a bare --backend lmstudio
+    # (with no explicit --url) keeps the llama default and the health check
+    # fails. Do a second URL swap if the CLI flipped the backend.
+    if args.backend and args.backend != cfg.backend:
+        from argus.config import DEFAULT_URLS
+        prior_url, prior_backend = cfg.server_url, cfg.backend
+        cfg.backend = args.backend
+        if prior_url == DEFAULT_URLS.get(prior_backend):
+            cfg.server_url = DEFAULT_URLS[args.backend]
     if args.url:
         cfg.server_url = args.url
     if args.effort:
@@ -340,9 +351,14 @@ def main() -> None:
         cfg.profile = args.profile
 
     console = Console(highlight=False, theme=THEME)
-    client = LlamaClient(cfg.server_url)
+    if cfg.backend == "lmstudio":
+        client = LMStudioClient(cfg.server_url, api_key=cfg.api_key)
+        unreachable = f"LM Studio is not reachable at {cfg.server_url} — open the GUI and load a model"
+    else:
+        client = LlamaClient(cfg.server_url)
+        unreachable = f"llama-server is not reachable at {cfg.server_url}"
     if not client.health():
-        console.print(f"[err]llama-server is not reachable at {cfg.server_url}[/]")
+        console.print(f"[err]{unreachable}[/]")
         sys.exit(1)
     props = client.props()
     n_ctx = props.get("default_generation_settings", {}).get("n_ctx", 0)

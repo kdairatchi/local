@@ -23,12 +23,32 @@ ENV_MAP = {
     "ARGUS_SOFT_LIMIT": "soft_limit",
     "ARGUS_HARD_LIMIT": "hard_limit",
     "ARGUS_BASH_TIMEOUT": "bash_timeout",
+    "ARGUS_BACKEND": "backend",
+    "ARGUS_API_KEY": "api_key",
+}
+
+BACKENDS = ("llama", "lmstudio")
+
+# Per-backend defaults for server_url when the user has not set one. We keep
+# a single `server_url` field so the LlamaClient/LMStudioClient split stays
+# invisible to every caller except the factory in __main__.
+DEFAULT_URLS = {
+    "llama":    "http://localhost:8010",
+    "lmstudio": "http://localhost:1234",
 }
 
 
 @dataclass
 class Config:
+    # Which backend to drive: "llama" (llama-server) or "lmstudio"
+    # (LM Studio's OpenAI-compatible endpoint).
+    backend: str = "llama"
+    # Server URL. If this stays at the default, load_config swaps in
+    # DEFAULT_URLS[backend] so the two backends do not step on each other.
     server_url: str = "http://localhost:8010"
+    # Bearer token for OpenAI-compatible backends (LM Studio accepts any
+    # non-empty string; some proxies enforce the value).
+    api_key: str = "lm-studio"
     # Context budget (tokens). Past the soft limit the session is compacted
     # before the next turn; the hard limit is never sent to the server.
     soft_limit: int = 32_000
@@ -129,6 +149,7 @@ def cfg_set_int(cfg: Config, field_name: str, env_name: str, raw: str) -> None:
 def load_config(path: Path | None = None) -> Config:
     path = path or HOME_DIR / "config.toml"
     cfg = Config()
+    default_llama_url = cfg.server_url  # remember the compiled default before overrides
     if path.exists():
         data = tomllib.loads(path.read_text())
         known = {f.name for f in fields(Config)}
@@ -138,6 +159,13 @@ def load_config(path: Path | None = None) -> Config:
     apply_env(cfg, os.environ)
     if cfg.reasoning_effort not in EFFORT_LEVELS:
         raise ValueError(f"reasoning_effort must be one of {EFFORT_LEVELS}")
+    if cfg.backend not in BACKENDS:
+        raise ValueError(f"backend must be one of {BACKENDS}, got {cfg.backend!r}")
+    # Auto-swap server_url only if the user left it at the llama default.
+    # A user who explicitly set an llama URL while on lmstudio gets an
+    # explanatory error elsewhere (health check will fail), not a silent swap.
+    if cfg.backend == "lmstudio" and cfg.server_url == default_llama_url:
+        cfg.server_url = DEFAULT_URLS["lmstudio"]
     from argus.profiles import PROFILES
     if cfg.profile not in PROFILES:
         raise ValueError(f"profile must be one of {tuple(PROFILES)}")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Protocol
 
@@ -145,6 +146,164 @@ class LlamaClient:
                 r.read()
                 raise ServerError(f"HTTP {r.status_code}: {r.text[:500]}")
             return accumulate(_sse_events(r.iter_lines()), handlers)
+
+
+class LMStudioClient:
+    """Alternative backend — LM Studio's OpenAI-compatible server on :1234.
+
+    Implements the same ChatClient Protocol as LlamaClient so Agent can swap
+    in without any awareness. LM Studio does not expose llama-server's
+    /tokenize, /props, or /slots endpoints, so those methods degrade:
+      count_tokens  → chars/4 estimate (good enough for the soft-limit check)
+      props         → minimal defaults so main() does not crash
+      slot_save/restore → no-op (-1 / 0) so Agent skips KV caching
+
+    Reasoning extraction: Qwen3 variants loaded in LM Studio emit
+    reasoning inside <think>...</think> blocks on the content stream (no
+    separate reasoning_content SSE field). We split those out to match
+    LlamaClient's ChatResult shape.
+    """
+
+    def __init__(self, base_url: str, api_key: str = "lm-studio", timeout: float = 3600.0):
+        self.base_url = base_url.rstrip("/")
+        if not self.base_url.endswith("/v1"):
+            self.base_url = self.base_url + "/v1"
+        self.api_key = api_key
+        self.model: str | None = None  # resolved on first chat()
+        self.http = httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0))
+
+    def _headers(self) -> dict:
+        return {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+
+    def health(self) -> bool:
+        try:
+            return self.http.get(f"{self.base_url}/models", headers=self._headers()).status_code == 200
+        except httpx.HTTPError:
+            return False
+
+    def list_models(self) -> list[str]:
+        try:
+            r = self.http.get(f"{self.base_url}/models", headers=self._headers())
+            return [m.get("id", "") for m in r.json().get("data", []) if m.get("id")]
+        except (httpx.HTTPError, ValueError):
+            return []
+
+    def _pick_model(self) -> str:
+        if self.model:
+            return self.model
+        env = os.environ.get("LMSTUDIO_MODEL") or os.environ.get("ARGUS_MODEL")
+        if env:
+            self.model = env
+            return env
+        models = self.list_models()
+        if not models:
+            raise ServerError("LM Studio reports no loaded models; load one in the GUI")
+        self.model = models[0]
+        return self.model
+
+    def props(self) -> dict:
+        # LM Studio has no /props. Return conservative defaults so main()'s
+        # n_ctx check does not shrink the budget to zero.
+        return {"default_generation_settings": {"n_ctx": 32_000}}
+
+    def count_tokens(self, text: str) -> int:
+        # chars/4 is the standard GPT-ish estimate; precise enough for the
+        # soft-limit check in Agent.
+        return max(1, len(text) // 4)
+
+    def slot_save(self, filename: str) -> int:
+        return -1  # unsupported — Agent treats -1 as "do not try again"
+
+    def slot_restore(self, filename: str) -> int:
+        return 0
+
+    def chat(self, messages, tools, *, max_tokens, reasoning_effort, temperature,
+             sampling=None, handlers=None) -> ChatResult:
+        handlers = handlers or StreamHandlers()
+        body = {
+            "model": self._pick_model(),
+            "messages": messages,
+            "stream": True,
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+        }
+        if tools:
+            body["tools"] = tools
+            body["tool_choice"] = "auto"
+        # Sampling params are best-effort — LM Studio ignores unknown keys.
+        if sampling:
+            body.update(sampling)
+
+        with self.http.stream(
+            "POST", f"{self.base_url}/chat/completions",
+            json=body, headers=self._headers(),
+        ) as r:
+            if r.status_code != 200:
+                r.read()
+                raise ServerError(f"HTTP {r.status_code}: {r.text[:500]}")
+            return _accumulate_openai_compat(_sse_events(r.iter_lines()), handlers)
+
+
+def _split_reasoning(content: str) -> tuple[str, str]:
+    """Pull <think>...</think> blocks out of a Qwen-style content stream.
+
+    Returns (clean_content, reasoning). The agent appends reasoning back to
+    the assistant message so the KV cache stays byte-identical across turns.
+    """
+    import re
+    reasoning_parts = re.findall(r"<think>(.*?)</think>", content, flags=re.DOTALL)
+    clean = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+    return clean, "\n".join(reasoning_parts)
+
+
+def _accumulate_openai_compat(events: Iterator[dict], handlers: StreamHandlers) -> ChatResult:
+    """OpenAI-compat stream accumulator. Same shape as accumulate() but with
+    no prompt_progress / timings events (LM Studio does not emit them) and
+    a post-pass to split <think>...</think> reasoning from content.
+    """
+    res = ChatResult()
+    calls: dict[int, dict] = {}
+    content: list[str] = []
+    reasoning: list[str] = []
+    for ev in events:
+        for choice in ev.get("choices", []):
+            delta = choice.get("delta") or {}
+            # Some LM Studio runtimes already split reasoning into
+            # reasoning_content — honor it when present.
+            if delta.get("reasoning_content"):
+                reasoning.append(delta["reasoning_content"])
+                handlers.on_reasoning(delta["reasoning_content"])
+            if delta.get("content"):
+                content.append(delta["content"])
+                handlers.on_content(delta["content"])
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(tc.get("index", 0), {
+                    "id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                if tc.get("id"):
+                    slot["id"] = tc["id"]
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                    handlers.on_tool_call_start(slot["function"]["name"])
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
+            if choice.get("finish_reason"):
+                res.finish_reason = choice["finish_reason"]
+
+    raw = "".join(content)
+    # If reasoning hasn't been split out of the stream yet, do it now.
+    if not reasoning and "<think>" in raw:
+        clean, think = _split_reasoning(raw)
+        res.content = clean
+        res.reasoning = think
+    else:
+        res.content = raw
+        res.reasoning = "".join(reasoning)
+
+    res.tool_calls = [calls[i] for i in sorted(calls)]
+    for i, tc in enumerate(res.tool_calls):
+        tc["id"] = tc["id"] or f"call_{i}"
+    return res
 
 
 def _sse_events(lines: Iterator[str]) -> Iterator[dict]:

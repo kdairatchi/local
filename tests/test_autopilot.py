@@ -421,6 +421,131 @@ def test_mcp_unknown_method_raises():
 # Tool registry wiring
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# workflow parser
+# ---------------------------------------------------------------------------
+
+def test_workflow_parse_skips_comments_and_blanks(tmp_path):
+    from argus.workflow import parse
+    wf = tmp_path / "x.wf"
+    wf.write_text("# head\n\nretro mapbox\n# tail\nretro acme\n\n")
+    steps = parse(wf)
+    assert [s.kind for s in steps] == ["retro", "retro"]
+    assert [s.args for s in steps] == [["mapbox"], ["acme"]]
+
+
+def test_workflow_parse_expands_date_and_epoch(tmp_path):
+    import datetime
+    from argus.workflow import parse
+    wf = tmp_path / "x.wf"
+    wf.write_text("report mapbox --out /tmp/$DATE-$EPOCH.md\n")
+    steps = parse(wf)
+    today = datetime.date.today().isoformat()
+    assert today in steps[0].args[-1]
+    # Expansion replaced both markers, not left a literal $
+    assert "$" not in steps[0].args[-1]
+
+
+def test_workflow_parse_refuses_unknown_kind(tmp_path):
+    from argus.workflow import parse
+    wf = tmp_path / "x.wf"
+    wf.write_text("badkind foo\n")
+    with pytest.raises(SyntaxError, match="unknown step kind"):
+        parse(wf)
+
+
+def test_workflow_parse_joins_continuations(tmp_path):
+    from argus.workflow import parse
+    wf = tmp_path / "x.wf"
+    wf.write_text("retro \\\n  mapbox\n")
+    steps = parse(wf)
+    assert steps == [steps[0]]  # exactly one
+    assert steps[0].args == ["mapbox"]
+
+
+def test_workflow_run_stops_on_error(tmp_path, monkeypatch):
+    from argus import workflow
+    wf = tmp_path / "x.wf"
+    wf.write_text("retro winner\nbadbbcli\n")  # 2nd will be parse error
+    # Use mixable successful step + a step we can intercept.
+    wf.write_text("retro winner\nretro loser\n")
+
+    calls = []
+
+    def fake_retro(step):
+        calls.append(step.args[0])
+        if step.args[0] == "loser":
+            return 1, "fail"
+        return 0, "ok"
+
+    monkeypatch.setitem(workflow.RUNNERS, "retro", fake_retro)
+    monkeypatch.setattr(workflow, "SHARED_JOURNAL", tmp_path / "j.jsonl")
+    res = workflow.run(wf)
+    assert res.stopped_on_error is True
+    assert len(res.steps_run) == 2
+    assert calls == ["winner", "loser"]
+
+
+def test_workflow_run_continue_on_error(tmp_path, monkeypatch):
+    from argus import workflow
+    wf = tmp_path / "x.wf"
+    wf.write_text("retro loser\nretro winner\n")
+
+    def fake_retro(step):
+        return (1 if step.args[0] == "loser" else 0), "x"
+
+    monkeypatch.setitem(workflow.RUNNERS, "retro", fake_retro)
+    monkeypatch.setattr(workflow, "SHARED_JOURNAL", tmp_path / "j.jsonl")
+    res = workflow.run(wf, continue_on_error=True)
+    assert res.stopped_on_error is False
+    assert len(res.steps_run) == 2
+
+
+def test_workflow_journal_logs_each_step(tmp_path, monkeypatch):
+    from argus import workflow
+    j = tmp_path / "j.jsonl"
+    monkeypatch.setattr(workflow, "SHARED_JOURNAL", j)
+    monkeypatch.setitem(workflow.RUNNERS, "retro", lambda s: (0, "ok"))
+    wf = tmp_path / "x.wf"
+    wf.write_text("retro mapbox\nretro acme\n")
+    workflow.run(wf)
+    lines = [json.loads(l) for l in j.read_text().splitlines() if l]
+    assert len(lines) == 2
+    assert all(l["action"] == "workflow-step" for l in lines)
+    assert all(l["technique"] == "workflow:retro" for l in lines)
+    assert {l["target"] for l in lines} == {"mapbox", "acme"}
+
+
+# ---------------------------------------------------------------------------
+# journal_cli
+# ---------------------------------------------------------------------------
+
+def test_journal_cli_check_exit_code(journal, monkeypatch, capsys):
+    from argus.journal_cli import main
+    # Clean fixture
+    _write(journal, ts=_iso(), target="t", severity="high",
+           vuln_class="ssti", technique="brain:claude")
+    assert main(["check"]) == 0
+    out = capsys.readouterr().out
+    assert "clean" in out
+
+    # Dirty fixture
+    journal.open("a").write("{not json\n")
+    assert main(["check"]) == 1
+    out = capsys.readouterr().out
+    assert "issues" in out
+
+
+def test_journal_cli_pick_json(journal, capsys):
+    from argus.journal_cli import main
+    # Empty journal path still parses, just prints the empty fallback.
+    rc = main(["pick", "--limit", "3", "--json"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    # Either a JSON array or the fallback sentence — both valid.
+    assert "[" in out or "no ranked handles" in out
+
+
 def test_rscan_and_last_bbcli_tools_registered():
     from argus.tools.registry import all_tools
     tools = all_tools()

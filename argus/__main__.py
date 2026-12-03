@@ -44,6 +44,8 @@ COMMANDS = {
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
+    "workflow": "run a workflow file: /workflow <path> [--continue-on-error]  — one step per line (bbcli/rscan/retro/report)",
+    "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -69,8 +71,11 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["bb", "finding", "journal", "pick", "digest", "health"],
      "Workspace surface — bbcli passthrough, shared journal, picker, digest."),
     ("Both modes · autopilot",
-     ["auto", "campaign", "cron"],
-     "Autonomous hunt driver, multi-target campaign, CronLord schedule."),
+     ["auto", "campaign", "cron", "workflow"],
+     "Autonomous hunt driver, multi-target campaign, CronLord schedule, workflow files."),
+    ("Both modes · introspection",
+     ["mcp"],
+     "Check the MCP stdio server from inside the REPL."),
     ("Both modes · settings",
      ["mode", "model", "settings", "profile", "effort"],
      "Flip between modes, swap model / profile, see live config."),
@@ -475,6 +480,118 @@ def _handle_campaign(agent: Agent, arg: str, console: Console) -> None:
                   + f" budget-each=[accent]{budget_each}s[/] "
                   f"max-findings-each=[accent]{max_findings_each}[/]")
     c.start()
+
+
+def _handle_workflow(arg: str, console: Console) -> None:
+    """/workflow <path> [--continue-on-error] — run a workflow file.
+
+    Format: one step per line.
+        bbcli <subcommand> <args...>
+        rscan <args...>
+        retro <handle>
+        report <handle> [--out path]
+    Variables: $DATE, $EPOCH. Comments: #. Continuation: trailing \\.
+    """
+    import shlex
+    from argus.workflow import run as wf_run
+    tokens = shlex.split(arg) if arg else []
+    if not tokens:
+        console.print("  [err]Usage: /workflow <path> [--continue-on-error][/]")
+        return
+    cont = False
+    path: Path | None = None
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--continue-on-error":
+            cont = True; i += 1; continue
+        if path is None and not t.startswith("-"):
+            path = Path(t).expanduser(); i += 1; continue
+        console.print(f"  [err]Unknown /workflow argument {t!r}[/]")
+        return
+    if path is None or not path.exists():
+        console.print(f"  [err]Workflow file not found: {path}[/]")
+        return
+    def _event(msg: str) -> None:
+        console.print(f"  [muted][wf][/] {msg}")
+    try:
+        result = wf_run(path, continue_on_error=cont, on_event=_event)
+    except SyntaxError as e:
+        console.print(f"  [err]{e}[/]")
+        return
+    marker = "err" if result.stopped_on_error else "ok"
+    console.print(f"  [{marker}]{result.summary()}[/]")
+    for sr in result.steps_run:
+        tag = "ok" if sr.exit_code == 0 else "err"
+        console.print(f"    [{tag}]{sr.step.kind:6}[/] "
+                      f"[muted]line {sr.step.line_no}[/] "
+                      f"[muted]{sr.duration_s:.1f}s exit={sr.exit_code}[/]")
+
+
+def _handle_mcp(arg: str, console: Console) -> None:
+    """/mcp status — launch a child `argus --mcp`, run initialize +
+    tools/list against it over stdio, print the result, shut it down.
+
+    This is a health check: it confirms the MCP server actually serves,
+    not just that `argus --mcp` is a flag.
+    """
+    import json, subprocess, sys, shlex
+    tokens = shlex.split(arg) if arg else []
+    sub = tokens[0] if tokens else "status"
+    if sub != "status":
+        console.print(f"  [err]Unknown /mcp subcommand {sub!r}  (try: status)[/]")
+        return
+    # Use the same Python that's running argus — most reliable path.
+    cmd = [sys.executable, "-m", "argus", "--mcp"]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, bufsize=1)
+    except OSError as e:
+        console.print(f"  [err]Could not spawn MCP server: {e}[/]")
+        return
+    assert proc.stdin and proc.stdout
+    messages = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+    ]
+    try:
+        for m in messages:
+            proc.stdin.write(json.dumps(m) + "\n")
+        proc.stdin.flush()
+        # Read exactly two responses (init + tools/list).
+        init_line = proc.stdout.readline()
+        tools_line = proc.stdout.readline()
+    finally:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+    try:
+        init = json.loads(init_line).get("result", {})
+        tl = json.loads(tools_line).get("result", {})
+    except (json.JSONDecodeError, AttributeError):
+        console.print("  [err]MCP server did not return a parseable response[/]")
+        err = proc.stderr.read() if proc.stderr else ""
+        if err:
+            console.print(f"  [muted]stderr:[/] {err[:500]}")
+        return
+    si = init.get("serverInfo", {})
+    console.print(f"  [ok]MCP server up[/] "
+                  f"[muted]{si.get('name', '?')} v{si.get('version', '?')} "
+                  f"· protocol {init.get('protocolVersion', '?')}[/]")
+    tools = tl.get("tools", [])
+    console.print(f"  [muted]{len(tools)} tools:[/]")
+    for t in tools:
+        desc = t.get("description", "")
+        if len(desc) > 72:
+            desc = desc[:72] + "…"
+        console.print(f"    [accent]{t.get('name'):24}[/] [muted]{desc}[/]")
 
 
 def _handle_digest(arg: str, console: Console) -> None:
@@ -1463,6 +1580,10 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_cron(agent, arg, console)
     elif cmd == "campaign":
         _handle_campaign(agent, arg, console)
+    elif cmd == "workflow":
+        _handle_workflow(arg, console)
+    elif cmd == "mcp":
+        _handle_mcp(arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")

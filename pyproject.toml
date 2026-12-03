@@ -12,6 +12,7 @@ dependencies = [
 
 [project.scripts]
 argus = "argus.__main__:main"
+argus-journal = "argus.journal_cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8"]

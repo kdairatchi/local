@@ -264,6 +264,94 @@ def pick_session(agent: Agent, console: Console) -> str | None:
 
 # -- commands -----------------------------------------------------------------
 
+def _handle_campaign(agent: Agent, arg: str, console: Console) -> None:
+    """/campaign h1 h2 ...            run pilots in series over the handles
+       /campaign h1 h2 --parallel N   up to N concurrent pilots
+       /campaign status               current state + per-handle progress
+       /campaign stop                 stop the campaign and all its pilots
+    Flags: --budget-each S  --max-findings-each N  --phases csv
+    """
+    import shlex
+    from argus.campaign import Campaign
+    from argus.autopilot import DEFAULT_PHASES
+
+    tokens = shlex.split(arg) if arg else []
+    if not tokens:
+        console.print("  [err]Usage: /campaign <h1> <h2> ... [flags]  or  /campaign status|stop[/]")
+        return
+    head = tokens[0]
+
+    if head == "status":
+        c = getattr(agent, "campaign", None)
+        if not c:
+            console.print("  [muted]No campaign in this session.[/]")
+            return
+        tag = "[ok]running[/]" if c.is_running() else "[muted]idle[/]"
+        console.print(f"  {tag} {c.state.summary()}")
+        if c.state.finished:
+            console.print(f"  [muted]finished:[/] {', '.join(c.state.finished)}")
+        return
+
+    if head == "stop":
+        c = getattr(agent, "campaign", None)
+        if not c or not c.is_running():
+            console.print("  [muted]No campaign running.[/]")
+            return
+        c.stop(reason="user")
+        console.print("  [muted]Stop requested — pilots will stop their current phases.[/]")
+        return
+
+    # Parse handles up to the first flag.
+    handles: list[str] = []
+    i = 0
+    while i < len(tokens) and not tokens[i].startswith("--"):
+        handles.append(tokens[i])
+        i += 1
+    if not handles:
+        console.print("  [err]No handles given.[/]")
+        return
+
+    parallel = 1
+    mode = "series"
+    budget_each = 1800
+    max_findings_each = 5
+    phases = DEFAULT_PHASES
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--parallel" and i + 1 < len(tokens):
+            parallel = int(tokens[i + 1]); mode = "parallel"
+            i += 2; continue
+        if t == "--budget-each" and i + 1 < len(tokens):
+            budget_each = int(tokens[i + 1]); i += 2; continue
+        if t == "--max-findings-each" and i + 1 < len(tokens):
+            max_findings_each = int(tokens[i + 1]); i += 2; continue
+        if t == "--phases" and i + 1 < len(tokens):
+            phases = tuple(x.strip() for x in tokens[i + 1].split(",") if x.strip())
+            i += 2; continue
+        console.print(f"  [err]Unknown /campaign flag {t!r}[/]")
+        return
+
+    existing = getattr(agent, "campaign", None)
+    if existing and existing.is_running():
+        console.print("  [err]Campaign already running — /campaign stop first.[/]")
+        return
+
+    def _event(msg: str) -> None:
+        console.print(f"  [muted][campaign][/] {msg}")
+
+    c = Campaign(handles, mode=mode, parallel=parallel,
+                 budget_each_s=budget_each,
+                 max_findings_each=max_findings_each,
+                 phases=phases, on_event=_event)
+    agent.campaign = c
+    console.print(f"  [ok]Campaign armed:[/] handles=[accent]{','.join(handles)}[/] "
+                  f"mode=[accent]{mode}[/]"
+                  + (f" parallel=[accent]{parallel}[/]" if mode == "parallel" else "")
+                  + f" budget-each=[accent]{budget_each}s[/] "
+                  f"max-findings-each=[accent]{max_findings_each}[/]")
+    c.start()
+
+
 def _handle_digest(arg: str, console: Console) -> None:
     """/digest [--limit N] — one table across every recently active handle,
     combining the picker's score with each target's retro."""
@@ -310,6 +398,27 @@ def _handle_digest(arg: str, console: Console) -> None:
         for r in err_rows[:5]:
             errs = ", ".join(f"{p}×{c}" for p, c in r.phase_errors)
             console.print(f"    [accent]{r.handle}[/] [muted]— {errs}[/]")
+
+    # Runtime-override verdict — surface stack-routing entries that don't pay.
+    try:
+        from argus.override_feedback import analyze
+        stats = analyze()
+        pays = [s for s in stats if s.verdict == "pays"]
+        hurts = [s for s in stats if s.verdict == "not-helpful"]
+        if pays or hurts:
+            console.print("  [muted]Stack-routing verdict (medium+ finding within 2h of override):[/]")
+        for s in pays[:5]:
+            console.print(f"    [ok]pays[/] [accent]{s.matched_token}[/] "
+                          f"[muted]→ {s.runtime} on {s.phase} "
+                          f"({s.wins}/{s.observations} wins across {len(s.targets)} targets)[/]")
+        for s in hurts[:5]:
+            console.print(f"    [err]not-helpful[/] [accent]{s.matched_token}[/] "
+                          f"[muted]→ {s.runtime} on {s.phase} "
+                          f"({s.wins}/{s.observations} wins · "
+                          f"consider removing from STACK_OVERRIDES)[/]")
+    except Exception as e:
+        console.print(f"  [muted]override-feedback skipped: {type(e).__name__}[/]")
+
     console.print(f"  [muted]{len(rows)} targets · /auto {rows[0].handle} to launch top pick[/]")
 
 
@@ -1265,8 +1374,13 @@ def main() -> None:
             _run_bbcli(line, console)
         else:
             run_turn(agent, line, ui, console)
-    # Stop an in-flight pilot before saving — otherwise the daemon thread
-    # keeps writing to the journal after the user thinks they quit.
+    # Stop any in-flight autonomous driver (pilot or campaign) before saving
+    # — otherwise daemon threads keep writing to the journal after the user
+    # thinks they quit.
+    campaign = getattr(agent, "campaign", None)
+    if campaign and campaign.is_running():
+        campaign.stop(reason="session-exit")
+        campaign.join(timeout=10)
     pilot = getattr(agent, "pilot", None)
     if pilot and pilot.is_running():
         pilot.stop(reason="session-exit")

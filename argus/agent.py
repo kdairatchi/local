@@ -144,6 +144,11 @@ class Agent:
         # default (file missing = no hooks fire).
         from argus.hooks import HookManager
         self.hooks = HookManager()
+        # Undo journal — tracks every file mutation via the tool dispatch so
+        # /revert can roll back the last write_file / edit_file. Session-
+        # scoped; cleared on new_session().
+        from argus.undo import UndoJournal
+        self.undo: UndoJournal | None = None
         self.store = SessionStore(cfg.sessions_dir)
         # None = unknown until the first save; False once the server says unsupported.
         self.kv_enabled: bool | None = None if cfg.kv_cache else False
@@ -177,6 +182,10 @@ class Agent:
         self.conv.pending_tokens = estimate_tokens(self.conv.system_prompt) + \
             estimate_tokens(json.dumps(self.tool_schemas))
         self._kv_saved_len = 0
+        from argus.undo import UndoJournal
+        if self.undo is not None:
+            self.undo.clear()
+        self.undo = UndoJournal(self.session_id)
         # session_start hook — fire once per session. Handy for `argus-journal
         # check` on open, auto-pull of fresh scope, or a "good morning" ping.
         try:
@@ -359,6 +368,15 @@ class Agent:
                 self.ui.tool_start(name, args)
                 if not self.permissions.check(tool, args):
                     return ToolResult("The user denied this tool call.", False), True
+                # Undo capture — before any file-mutating tool, snapshot the
+                # pre-state so /revert can roll it back. Best-effort; a
+                # capture failure doesn't block the tool.
+                if name in ("write_file", "edit_file") and self.undo is not None:
+                    try:
+                        from argus.tools.fs import resolve as _resolve
+                        self.undo.capture(name, _resolve(args.get("path", "")))
+                    except Exception:
+                        pass
                 # pre_tool_use hooks — a block-exit hook refuses the call.
                 hooks = getattr(self, "hooks", None)
                 if hooks is not None:

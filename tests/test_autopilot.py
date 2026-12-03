@@ -662,6 +662,134 @@ timeout_s = 0.1
     assert runs[0].exit_code == 124
 
 
+# ---------------------------------------------------------------------------
+# user commands (.md slash commands)
+# ---------------------------------------------------------------------------
+
+def test_user_commands_parses_frontmatter(tmp_path):
+    from argus.user_commands import discover
+    (tmp_path / "cvss.md").write_text("""---
+name: cvss
+description: Score a CVSS vector
+mode: ai
+---
+
+Score the vector `$ARGS` and return the base metric.
+""")
+    cmds = discover(tmp_path)
+    assert "cvss" in cmds
+    cmd = cmds["cvss"]
+    assert cmd.name == "cvss"
+    assert cmd.description == "Score a CVSS vector"
+    assert cmd.mode == "ai"
+    assert "$ARGS" in cmd.body
+    # Frontmatter is stripped from body.
+    assert "name: cvss" not in cmd.body
+
+
+def test_user_commands_missing_frontmatter_uses_stem(tmp_path):
+    from argus.user_commands import discover
+    (tmp_path / "quick.md").write_text("Just the body with `$ARGS`.")
+    cmds = discover(tmp_path)
+    assert "quick" in cmds
+    assert cmds["quick"].mode == "ai"  # default
+    assert cmds["quick"].body.startswith("Just")
+
+
+def test_user_commands_render_substitutes_args_and_positionals():
+    from argus.user_commands import UserCommand, render
+    cmd = UserCommand(name="x", description="", body="full=$ARGS one=$1 two=$2",
+                        mode="ai")
+    rendered = render(cmd, "alpha beta gamma")
+    assert "full=alpha beta gamma" in rendered
+    assert "one=alpha" in rendered
+    assert "two=beta" in rendered
+
+
+def test_user_commands_render_missing_positional_becomes_empty():
+    from argus.user_commands import UserCommand, render
+    cmd = UserCommand(name="x", description="", body="a=$1 b=$2 c=$3",
+                        mode="ai")
+    rendered = render(cmd, "only")
+    assert rendered == "a=only b= c="
+
+
+def test_user_commands_install_starters(tmp_path):
+    from argus.user_commands import install_starters, discover
+    n = install_starters(tmp_path)
+    assert n >= 3  # cvss + chain + intel at minimum
+    assert (tmp_path / "cvss.md").exists()
+    # Second call is a no-op.
+    assert install_starters(tmp_path) == 0
+    # Discovery picks them up.
+    cmds = discover(tmp_path)
+    assert "cvss" in cmds and "chain" in cmds and "intel" in cmds
+
+
+def test_user_commands_install_preserves_user_edits(tmp_path):
+    from argus.user_commands import install_starters, STARTERS_DIR
+    (tmp_path / "cvss.md").write_text("MY custom cvss\n")
+    install_starters(tmp_path)
+    assert (tmp_path / "cvss.md").read_text() == "MY custom cvss\n"
+
+
+# ---------------------------------------------------------------------------
+# undo journal
+# ---------------------------------------------------------------------------
+
+def test_undo_restores_overwrite(tmp_path, monkeypatch):
+    from argus import undo
+    monkeypatch.setattr(undo, "UNDO_ROOT", tmp_path / "undo")
+    target = tmp_path / "t.txt"
+    target.write_text("original")
+    j = undo.UndoJournal("sess1")
+    j.capture("write_file", target)
+    target.write_text("mutated")
+    entry = j.pop_and_restore()
+    assert entry.existed_before is True
+    assert target.read_text() == "original"
+    assert j.stack == []
+
+
+def test_undo_removes_newly_created_file(tmp_path, monkeypatch):
+    from argus import undo
+    monkeypatch.setattr(undo, "UNDO_ROOT", tmp_path / "undo")
+    target = tmp_path / "t.txt"
+    j = undo.UndoJournal("sess1")
+    j.capture("write_file", target)  # target doesn't exist yet
+    target.write_text("new content")
+    assert target.exists()
+    entry = j.pop_and_restore()
+    assert entry.existed_before is False
+    assert not target.exists()
+
+
+def test_undo_stack_order_lifo(tmp_path, monkeypatch):
+    from argus import undo
+    monkeypatch.setattr(undo, "UNDO_ROOT", tmp_path / "undo")
+    j = undo.UndoJournal("sess1")
+    for i in range(3):
+        f = tmp_path / f"t{i}.txt"
+        f.write_text(f"orig{i}")
+        j.capture("edit_file", f)
+        f.write_text(f"mut{i}")
+    # Pop restores t2 first.
+    e = j.pop_and_restore()
+    assert e.path.name == "t2.txt"
+    assert (tmp_path / "t2.txt").read_text() == "orig2"
+    # Then t1.
+    e = j.pop_and_restore()
+    assert e.path.name == "t1.txt"
+    assert len(j.stack) == 1
+
+
+def test_undo_empty_stack_returns_none(tmp_path, monkeypatch):
+    from argus import undo
+    monkeypatch.setattr(undo, "UNDO_ROOT", tmp_path / "undo")
+    j = undo.UndoJournal("sess1")
+    assert j.pop_and_restore() is None
+
+
 def test_rscan_and_last_bbcli_tools_registered():
     from argus.tools.registry import all_tools
     tools = all_tools()

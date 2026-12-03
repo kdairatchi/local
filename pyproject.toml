@@ -25,7 +25,7 @@ build-backend = "hatchling.build"
 packages = ["argus"]
 # Ship the bundled skills (SKILL.md + any helper files) inside the wheel so they
 # are discoverable on any machine, not just from the source checkout.
-artifacts = ["argus/skills/**"]
+artifacts = ["argus/skills/**", "argus/commands_starter/**"]
 
 [tool.hatch.build.targets.sdist]
 include = ["argus", "README.md", "install.sh", "scripts", "tests", "pyproject.toml"]

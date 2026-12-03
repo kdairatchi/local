@@ -47,6 +47,8 @@ COMMANDS = {
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
     "workflow": "run a workflow file: /workflow <path> [--continue-on-error]  — one step per line (bbcli/rscan/retro/report)",
     "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
+    "revert": "roll back the last file-mutating tool call (write_file / edit_file)",
+    "commands": "list user-authored slash commands: /commands  ·  /commands install  (copy starter pack)",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -75,8 +77,11 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["auto", "campaign", "cron", "workflow"],
      "Autonomous hunt driver, multi-target campaign, CronLord schedule, workflow files."),
     ("Both modes · introspection",
-     ["mcp", "doctor"],
-     "Check the MCP stdio server and the full argus environment."),
+     ["mcp", "doctor", "commands"],
+     "Check the MCP stdio server, the full argus environment, and user slash commands."),
+    ("AI mode · tool recovery",
+     ["revert"],
+     "Undo the last file-mutating tool call."),
     ("Both modes · settings",
      ["mode", "model", "settings", "profile", "effort"],
      "Flip between modes, swap model / profile, see live config."),
@@ -593,6 +598,67 @@ def _handle_mcp(arg: str, console: Console) -> None:
         if len(desc) > 72:
             desc = desc[:72] + "…"
         console.print(f"    [accent]{t.get('name'):24}[/] [muted]{desc}[/]")
+
+
+def _handle_revert(agent: Agent, console: Console) -> None:
+    """/revert — roll back the last file-mutating tool call (write_file /
+    edit_file). Backups live under ~/.argus/undo/<session>/ until they're
+    restored. Prints the resulting undo stack.
+    """
+    if agent.undo is None:
+        console.print("  [muted]Undo journal is not initialized yet (no session).[/]")
+        return
+    if not agent.undo.stack:
+        console.print("  [muted]Nothing to revert — the undo stack is empty.[/]")
+        return
+    try:
+        entry = agent.undo.pop_and_restore()
+    except OSError as e:
+        console.print(f"  [err]Revert failed, kept on stack for retry: {e}[/]")
+        return
+    action = "removed" if not entry.existed_before else "restored"
+    console.print(f"  [ok]{action}[/] [accent]{entry.path}[/] "
+                  f"[muted]— was {entry.tool} #{entry.seq:04d}[/]")
+    remaining = agent.undo.summary()
+    if remaining:
+        console.print("  [muted]Remaining:[/]")
+        for line in remaining:
+            console.print(line)
+
+
+def _handle_commands_list(arg: str, console: Console) -> None:
+    """/commands              — list user-authored slash commands
+    /commands install       — copy the starter pack (cvss, chain, intel)
+                               into ~/.argus/commands/ (skips existing)
+    """
+    from argus import user_commands
+    if arg.strip() == "install":
+        n = user_commands.install_starters()
+        if n == 0:
+            console.print(f"  [muted]Nothing new to install — every starter already exists at "
+                          f"{user_commands.COMMANDS_DIR}[/]")
+        else:
+            console.print(f"  [ok]Installed[/] {n} starter command(s) "
+                          f"[muted]→ {user_commands.COMMANDS_DIR}[/]")
+        return
+    cmds = user_commands.discover()
+    if not cmds:
+        console.print(f"  [muted]No user commands at {user_commands.COMMANDS_DIR}[/]")
+        console.print("  [muted]Run [accent]/commands install[/] [muted]to copy a 3-command "
+                      "starter pack (cvss, chain, intel).[/]")
+        console.print("  [muted]Or add your own:[/]")
+        console.print("    [accent]~/.argus/commands/<name>.md[/]  with frontmatter "
+                      "[muted](name, description, mode)[/]")
+        return
+    t = Table(box=None, padding=(0, 2))
+    t.add_column("name", style="accent")
+    t.add_column("mode", style="muted")
+    t.add_column("description", style="muted")
+    t.add_column("source", style="muted")
+    for cmd in sorted(cmds.values(), key=lambda c: c.name):
+        t.add_row("/" + cmd.name, cmd.mode, cmd.description or "(no description)",
+                  str(cmd.source))
+    console.print(Padding(t, (0, 0, 0, 2)))
 
 
 def _handle_digest(arg: str, console: Console) -> None:
@@ -1746,6 +1812,10 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_workflow(arg, console)
     elif cmd == "mcp":
         _handle_mcp(arg, console)
+    elif cmd == "revert":
+        _handle_revert(agent, console)
+    elif cmd == "commands":
+        _handle_commands_list(arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")
@@ -1852,7 +1922,18 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
     elif cmd == "reasoning":
         ui.toggle_reasoning()
     else:
-        console.print(f"  [err]Unknown command /{cmd}.[/] [muted]Try /help[/]")
+        # User slash commands — ~/.argus/commands/<cmd>.md
+        from argus import user_commands
+        user_cmds = user_commands.discover()
+        uc = user_cmds.get(cmd)
+        if uc is not None:
+            if uc.mode == "bbcli" or (uc.mode == "both" and agent.mode == "bbcli"):
+                _run_bbcli(user_commands.render(uc, arg), console)
+            else:
+                run_turn(agent, user_commands.render(uc, arg), ui, console)
+            return True
+        console.print(f"  [err]Unknown command /{cmd}.[/] [muted]Try /help · "
+                      f"or add ~/.argus/commands/{cmd}.md[/]")
     return True
 
 

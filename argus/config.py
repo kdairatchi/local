@@ -80,6 +80,13 @@ class Config:
     # Extra operator instructions appended to the system prompt (engagement scope,
     # target list, rules of engagement, preferred tooling, etc.).
     system_prompt_append: str = ""
+    # When ai mode starts a new session, prepend a compact digest (top handles
+    # with their worked/dead/try-next) to the system prompt so the model
+    # already knows what is worth hunting. Costs ~400 tokens; off by default
+    # on a cold workspace (no journal) and skipped automatically when empty.
+    digest_in_context: bool = True
+    # Max handles included in the in-context digest.
+    digest_in_context_limit: int = 5
     # Max consecutive model calls in one user turn before we stop the loop.
     max_steps: int = 40
     # Consecutive failed tool calls (bad args / unknown tool) before giving up.

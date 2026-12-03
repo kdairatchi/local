@@ -45,6 +45,38 @@ class DigestRow:
         )
 
 
+def format_compact(rows: list["DigestRow"], limit: int = 5) -> str:
+    """Render rows as a compact plain-text block suitable for a system prompt.
+    Target shape (~400 tokens for 5 handles):
+
+        ## Current hunt landscape (from ~/.claude-bug-bounty/hunt_journal.jsonl)
+        - alpha  score=100.0 pay/hr=10.0  wins=2  worked=ssti,rce  dead=—  try-next=ssrf,sqli,idor
+        - beta   score=20.0  pay/hr=2.0   wins=1  worked=xss      dead=—  try-next=rce,ssrf,sqli
+        - gamma  score=-1.5  pay/hr=0.0   wins=0  worked=—         dead=sqli  try-next=rce,ssrf,idor
+
+    Use this when arming the AI; the model can skim it to pick a target and
+    the worked/dead breakdown steers it away from proven-dead classes.
+    Returns empty string if rows is empty.
+    """
+    if not rows:
+        return ""
+    lines = [
+        "## Current hunt landscape",
+        "Journal-mined rank of recently-active handles. Prefer high `score`;"
+        " do not re-hunt classes in `dead`; `try-next` is for cold/untried"
+        " classes on that target.",
+    ]
+    for r in rows[:limit]:
+        worked = ",".join(r.worked[:3]) or "—"
+        dead = ",".join(r.dead[:3]) or "—"
+        tn = ",".join(r.try_next[:3]) or "—"
+        lines.append(
+            f"- {r.handle} score={r.score:.1f} pay/hr={r.payout_rate:.1f} "
+            f"wins={r.wins} worked={worked} dead={dead} try-next={tn}"
+        )
+    return "\n".join(lines)
+
+
 def build(limit: int = 10) -> list[DigestRow]:
     """Top N handles (by picker score) with their retros stitched in."""
     rows: list[DigestRow] = []

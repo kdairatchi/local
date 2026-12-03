@@ -438,6 +438,64 @@ def unfinished_pilots(max_age_h: float = 24.0) -> list[dict]:
     return unfinished
 
 
+def unfinished_campaign_handles(max_age_h: float = 48.0) -> dict | None:
+    """Return the most recent campaign-start whose handle set is not fully
+    covered by campaign-end finished handles, or None if every recent
+    campaign completed cleanly.
+
+    Shape: {"handles": [...], "finished": [...], "remaining": [...],
+            "mode": "...", "started_ts": <epoch>, "budget_each_s": ...}
+    """
+    cutoff = time.time() - max_age_h * 3600
+    entries = _load_journal_entries()
+    # Walk newest-first.
+    starts: list[tuple[float, dict]] = []
+    ends: list[tuple[float, dict]] = []
+    for e in entries:
+        ts = time.mktime(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
+            if e.get("ts") else 0.0
+        if ts < cutoff:
+            continue
+        if e.get("action") == "campaign-start":
+            starts.append((ts, e))
+        elif e.get("action") == "campaign-end":
+            ends.append((ts, e))
+    if not starts:
+        return None
+    starts.sort(key=lambda x: x[0], reverse=True)
+    ends.sort(key=lambda x: x[0], reverse=True)
+    ts_s, start = starts[0]
+    handles = list(start.get("handles") or [])
+    if not handles:
+        return None
+    # Any end entry newer than the start, listing a finished set that
+    # covers every handle? If yes, the campaign completed.
+    for ts_e, end in ends:
+        if ts_e < ts_s:
+            continue
+        finished = list(end.get("finished") or [])
+        if set(handles).issubset(set(finished)):
+            return None
+        remaining = [h for h in handles if h not in finished]
+        return {
+            "handles": handles, "finished": finished,
+            "remaining": remaining,
+            "mode": start.get("mode", "series"),
+            "started_ts": ts_s,
+            "budget_each_s": int(start.get("budget_each_s") or 1800),
+            "max_findings_each": int(start.get("max_findings_each") or 5),
+        }
+    # No matching campaign-end — assume still orphaned.
+    return {
+        "handles": handles, "finished": [],
+        "remaining": handles,
+        "mode": start.get("mode", "series"),
+        "started_ts": ts_s,
+        "budget_each_s": int(start.get("budget_each_s") or 1800),
+        "max_findings_each": int(start.get("max_findings_each") or 5),
+    }
+
+
 def completed_phases_for(target: str, since_s: float = 24 * 3600) -> set[str]:
     """Phases with a successful phase-end for this target in the last `since_s`
     seconds. The resume path skips these on the next run."""

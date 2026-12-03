@@ -39,9 +39,9 @@ COMMANDS = {
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus]",
-    "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] · /auto retro <handle>",
+    "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] · /auto retro <handle> · /auto report <handle> [--out path]",
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
-    "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop",
+    "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron list · /cron delete <id> · /cron health",
     "new": "start a new session (the current one stays saved)",
@@ -299,6 +299,34 @@ def _handle_campaign(agent: Agent, arg: str, console: Console) -> None:
             return
         c.stop(reason="user")
         console.print("  [muted]Stop requested — pilots will stop their current phases.[/]")
+        return
+
+    if head == "resume":
+        from argus.autopilot import unfinished_campaign_handles
+        info = unfinished_campaign_handles(max_age_h=48)
+        if not info:
+            console.print("  [muted]No unfinished campaigns in the last 48h.[/]")
+            return
+        remaining = info["remaining"]
+        if not remaining:
+            console.print("  [muted]Last campaign completed cleanly; nothing to resume.[/]")
+            return
+        existing = getattr(agent, "campaign", None)
+        if existing and existing.is_running():
+            console.print("  [err]Campaign already running — /campaign stop first.[/]")
+            return
+        def _event(msg: str) -> None:
+            console.print(f"  [muted][campaign][/] {msg}")
+        c = Campaign(remaining, mode=info["mode"], parallel=2,
+                     budget_each_s=info["budget_each_s"],
+                     max_findings_each=info["max_findings_each"],
+                     phases=DEFAULT_PHASES, on_event=_event)
+        agent.campaign = c
+        console.print(f"  [ok]Resuming campaign[/] "
+                      f"[muted]({len(remaining)}/{len(info['handles'])} handles left — "
+                      f"finished:[/] {', '.join(info['finished']) or 'none'}[muted])[/]")
+        console.print(f"  [muted]remaining: {', '.join(remaining)} · mode={info['mode']}[/]")
+        c.start()
         return
 
     # Parse handles up to the first flag.
@@ -612,6 +640,57 @@ def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
             return
         pilot.stop(reason="user")
         console.print("  [muted]Stop requested — current phase will be killed.[/]")
+        return
+
+    if head == "report":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /auto report <handle> [--out path][/]")
+            return
+        handle = tokens[1]
+        out_path = None
+        i = 2
+        while i < len(tokens):
+            if tokens[i] == "--out" and i + 1 < len(tokens):
+                out_path = Path(tokens[i + 1]).expanduser()
+                i += 2
+                continue
+            console.print(f"  [err]Unknown flag {tokens[i]!r}[/]")
+            return
+        from argus.autopilot import _bbcli_argv
+        argv = _bbcli_argv()
+        if not argv:
+            console.print("  [err]bbcli not found — cannot run report phase.[/]")
+            return
+        import subprocess as _sp
+        cmd = argv + ["brain", "hunt", handle, "--phase", "report"]
+        console.print(f"  [muted]Running: {' '.join(cmd)}[/]")
+        try:
+            proc = _sp.run(cmd, capture_output=True, text=True,
+                           timeout=1200, check=False)
+        except _sp.TimeoutExpired:
+            console.print(f"  [err]Report phase timed out[/]")
+            return
+        if proc.returncode != 0:
+            console.print(f"  [err]bbcli exited {proc.returncode}[/]")
+            if proc.stderr:
+                console.print(f"  [muted]{proc.stderr[-300:]}[/]")
+            return
+        out = out_path or Path.cwd() / f"argus-report-{handle}.md"
+        try:
+            out.write_text(proc.stdout)
+        except OSError as e:
+            console.print(f"  [err]Could not write {out}: {e}[/]")
+            return
+        # Also log into the argus engagement as a finding if the engagement is open.
+        try:
+            if agent.engagement and not agent.engagement.is_empty:
+                # Non-fatal if API shape differs.
+                agent.engagement.add_coverage(
+                    f"brain report · {handle}",
+                    note=f"written to {out}", source="argus-autopilot")
+        except Exception:
+            pass
+        console.print(f"  [ok]Report written:[/] {out} [muted]({len(proc.stdout):,} bytes)[/]")
         return
 
     if head == "retro":
@@ -1218,6 +1297,10 @@ def main() -> None:
                     help="autopilot comma-separated phase list; default recon,code-audit,chain-build")
     ap.add_argument("--auto-dry-run", action="store_true",
                     help="autopilot plan-only; print phases but do not execute")
+    ap.add_argument("--digest", action="store_true",
+                    help="print the cross-target digest and exit (headless)")
+    ap.add_argument("--digest-limit", type=int, default=10,
+                    help="handles in --digest output (default 10)")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")
@@ -1244,6 +1327,13 @@ def main() -> None:
         cfg.mode = args.mode
 
     console = Console(highlight=False, theme=THEME)
+
+    # Headless digest exits before the backend/LLM is required — the
+    # digest is pure journal mining.
+    if args.digest:
+        _handle_digest(f"--limit {args.digest_limit}", console)
+        return
+
     if cfg.backend == "lmstudio":
         client = LMStudioClient(cfg.server_url, api_key=cfg.api_key)
         unreachable = f"LM Studio is not reachable at {cfg.server_url} — open the GUI and load a model"

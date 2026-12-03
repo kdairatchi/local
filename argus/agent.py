@@ -153,8 +153,23 @@ class Agent:
         self.session_id = new_session_id()
         self.created = time.time()
         self.title = ""
+        append = self.cfg.system_prompt_append
+        # In-context digest: append the latest journal-mined ranking to the
+        # system prompt so the model opens the session already knowing what
+        # is worth hunting. Costs ~400 tokens; skipped silently when the
+        # journal is empty. Only applies in ai mode — bbcli mode does not
+        # use the LLM system prompt for routing decisions.
+        if self.cfg.digest_in_context and self.mode == "ai":
+            try:
+                from argus.digest import build as _digest_build, format_compact as _digest_fmt
+                rows = _digest_build(limit=self.cfg.digest_in_context_limit)
+                block = _digest_fmt(rows, limit=self.cfg.digest_in_context_limit)
+                if block:
+                    append = (append + "\n\n" + block).strip()
+            except Exception:
+                pass  # journal missing / bbcli unreachable — fall through quietly
         self.conv = Conversation(
-            build_system_prompt(self.skills, self.memory, self.profile, self.cfg.system_prompt_append))
+            build_system_prompt(self.skills, self.memory, self.profile, append))
         self.conv.pending_tokens = estimate_tokens(self.conv.system_prompt) + \
             estimate_tokens(json.dumps(self.tool_schemas))
         self._kv_saved_len = 0

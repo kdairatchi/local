@@ -39,6 +39,7 @@ COMMANDS = {
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus]",
+    "auto": "autonomous hunt pilot: /auto <handle> [--phases a,b] [--budget 1800] [--max-findings 5] [--dry-run] · /auto status · /auto stop",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -234,6 +235,103 @@ def pick_session(agent: Agent, console: Console) -> str | None:
 
 
 # -- commands -----------------------------------------------------------------
+
+def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
+    """Dispatch /auto subcommands: start | status | stop.
+
+    /auto <handle> [flags]
+    /auto status
+    /auto stop
+    """
+    import shlex
+    from argus.autopilot import Pilot, DEFAULT_PHASES
+
+    tokens = shlex.split(arg) if arg else []
+    if not tokens:
+        console.print("  [err]Usage: /auto <handle> [flags] · /auto status · /auto stop[/]")
+        return
+    head = tokens[0]
+
+    if head == "status":
+        pilot = getattr(agent, "pilot", None)
+        if not pilot:
+            console.print("  [muted]No pilot in this session.[/]")
+            return
+        state = pilot.state
+        tag = "[ok]running[/]" if pilot.is_running() else "[muted]idle[/]"
+        console.print(f"  {tag} {state.summary()}")
+        # Show recent phase results.
+        if state.phases_done:
+            t = Table(box=None, padding=(0, 2))
+            for col in ("phase", "rc", "duration_s", "findings"):
+                t.add_column(col, style="muted")
+            for p in state.phases_done[-5:]:
+                rc_style = "ok" if p.returncode == 0 else "err"
+                t.add_row(p.phase, f"[{rc_style}]{p.returncode}[/]",
+                          str(int(p.duration_s)), str(p.findings))
+            console.print(Padding(t, (0, 0, 0, 2)))
+        return
+
+    if head == "stop":
+        pilot = getattr(agent, "pilot", None)
+        if not pilot or not pilot.is_running():
+            console.print("  [muted]No pilot running.[/]")
+            return
+        pilot.stop(reason="user")
+        console.print("  [muted]Stop requested — current phase will be killed.[/]")
+        return
+
+    # Start.
+    existing = getattr(agent, "pilot", None)
+    if existing and existing.is_running():
+        console.print(f"  [err]Pilot already running:[/] {existing.state.summary()}")
+        console.print("  [muted]Use /auto stop first.[/]")
+        return
+
+    handle = head
+    phases = DEFAULT_PHASES
+    budget_s = 1800
+    max_findings = 5
+    dry_run = False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--phases" and i + 1 < len(tokens):
+            phases = tuple(x.strip() for x in tokens[i + 1].split(",") if x.strip())
+            i += 2; continue
+        if t == "--budget" and i + 1 < len(tokens):
+            try:
+                budget_s = int(tokens[i + 1])
+            except ValueError:
+                console.print(f"  [err]--budget expects int seconds, got {tokens[i+1]!r}[/]")
+                return
+            i += 2; continue
+        if t == "--max-findings" and i + 1 < len(tokens):
+            try:
+                max_findings = int(tokens[i + 1])
+            except ValueError:
+                console.print(f"  [err]--max-findings expects int, got {tokens[i+1]!r}[/]")
+                return
+            i += 2; continue
+        if t == "--dry-run":
+            dry_run = True; i += 1; continue
+        console.print(f"  [err]Unknown /auto flag {t!r}[/]")
+        return
+
+    def _event(msg: str) -> None:
+        # Fired from the pilot thread — Rich console is thread-safe for print.
+        console.print(f"  [muted][auto][/] {msg}")
+
+    pilot = Pilot(handle, phases=phases, budget_s=budget_s,
+                  max_findings=max_findings, dry_run=dry_run, on_event=_event)
+    agent.pilot = pilot
+    console.print(f"  [ok]Pilot armed:[/] target=[accent]{handle}[/] "
+                  f"phases=[accent]{','.join(phases)}[/] "
+                  f"budget=[accent]{budget_s}s[/] "
+                  f"max_findings=[accent]{max_findings}[/]"
+                  + (" [muted](dry-run)[/]" if dry_run else ""))
+    pilot.start()
+
 
 def _tail_journal(arg: str, console: Console) -> None:
     """Filtered tail of the shared v2 hunt journal. Supports:
@@ -564,6 +662,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _show_settings(agent, console)
     elif cmd == "journal":
         _tail_journal(arg, console)
+    elif cmd == "auto":
+        _handle_auto(agent, arg, console)
     elif cmd == "help":
         t = Table(box=None, padding=(0, 2))
         t.add_column(style="accent")
@@ -706,6 +806,18 @@ def main() -> None:
                     help="which backend to drive (default from config)")
     ap.add_argument("--mode", choices=("ai", "bbcli"),
                     help="start in ai (LLM-driven) or bbcli (CLI shell) mode")
+    ap.add_argument("--auto", metavar="HANDLE",
+                    help="headless autopilot: run the default phase pipeline against HANDLE, "
+                         "then exit. Combine with --auto-budget, --auto-max-findings, "
+                         "--auto-phases, --auto-dry-run.")
+    ap.add_argument("--auto-budget", type=int, default=1800,
+                    help="autopilot wall-clock budget in seconds (default 1800)")
+    ap.add_argument("--auto-max-findings", type=int, default=5,
+                    help="autopilot max findings before stop (default 5)")
+    ap.add_argument("--auto-phases", default="",
+                    help="autopilot comma-separated phase list; default recon,code-audit,chain-build")
+    ap.add_argument("--auto-dry-run", action="store_true",
+                    help="autopilot plan-only; print phases but do not execute")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")
@@ -791,6 +903,32 @@ def main() -> None:
         console.print(f"  [muted]session {agent.session_id} · continue with: argus -r {agent.session_id}[/]")
         return
 
+    if args.auto:
+        from argus.autopilot import Pilot, DEFAULT_PHASES
+        phases = (tuple(x.strip() for x in args.auto_phases.split(",") if x.strip())
+                  or DEFAULT_PHASES)
+        def _event(msg: str) -> None:
+            console.print(f"  [muted][auto][/] {msg}")
+        pilot = Pilot(args.auto, phases=phases, budget_s=args.auto_budget,
+                      max_findings=args.auto_max_findings, dry_run=args.auto_dry_run,
+                      on_event=_event)
+        console.print(f"  [ok]Pilot armed:[/] target=[accent]{args.auto}[/] "
+                      f"phases=[accent]{','.join(phases)}[/] "
+                      f"budget=[accent]{args.auto_budget}s[/] "
+                      f"max_findings=[accent]{args.auto_max_findings}[/]"
+                      + (" [muted](dry-run)[/]" if args.auto_dry_run else ""))
+        pilot.start()
+        try:
+            pilot.join()
+        except KeyboardInterrupt:
+            pilot.stop(reason="SIGINT")
+            pilot.join(timeout=10)
+        # exit code 0 on complete, 1 on preflight / stop
+        if pilot.state.reason_stopped and pilot.state.reason_stopped not in (
+                None, "complete") and not pilot.state.phases_done:
+            sys.exit(1)
+        return
+
     model = props.get("model_path", "").rsplit("/", 1)[-1].removesuffix(".gguf")
     prof = agent.profile.name
     extra = [f"profile: {'[warn]' + prof + ' — authorized engagement[/]' if prof == 'pentest' else prof}",
@@ -836,6 +974,12 @@ def main() -> None:
             _run_bbcli(line, console)
         else:
             run_turn(agent, line, ui, console)
+    # Stop an in-flight pilot before saving — otherwise the daemon thread
+    # keeps writing to the journal after the user thinks they quit.
+    pilot = getattr(agent, "pilot", None)
+    if pilot and pilot.is_running():
+        pilot.stop(reason="session-exit")
+        pilot.join(timeout=5)
     agent.save()
     # Finish writing the KV cache before we exit (a daemon thread would be killed
     # mid-write, leaving a corrupt file), but show that we're waiting.

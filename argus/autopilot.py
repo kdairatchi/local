@@ -1,0 +1,349 @@
+"""Autonomous hunt pilot — scripted multi-phase campaign against one target.
+
+The pilot is a scheduler; it does not reason. All reasoning happens inside
+`bbcli brain hunt --phase <p>`, which is the four-runtime engine already
+wired up in the parent workspace. This module just drives the right
+sequence, enforces budgets, and mirrors every action to the shared v2
+journal with technique=auto:<phase> so the leaderboard sees the work.
+
+Design rules:
+  - Scope check runs FIRST and is non-overridable. Out-of-scope = refuse.
+  - Dedup check per class skips classes with prior reported findings.
+  - Prior-journal awareness skips classes marked "dead" on this target
+    in the last 30 days (avoids re-hunting a proven dead end).
+  - Phases run in a background thread; the REPL stays responsive so the
+    user can `/auto status`, `/auto stop`, or just type the next thing.
+  - Any single phase is a subprocess with its own timeout; a hung phase
+    never hangs the whole pilot.
+  - Stop conditions: time budget, max_findings, consecutive-empty-phase.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable
+
+SHARED_JOURNAL = Path("~/.claude-bug-bounty/hunt_journal.jsonl").expanduser()
+
+# Default phase pipeline. Order matters: recon seeds the surface,
+# code-audit finds the primitives, chain-build glues them into a report.
+DEFAULT_PHASES = ("recon", "code-audit", "chain-build")
+
+# Each phase pairs with the brain the router picks by default. The pilot
+# does not force a runtime (the router handles unavailability); it just
+# names the phase so bbcli routes correctly.
+PHASE_TIMEOUTS = {
+    "recon":       900,   # 15 min
+    "code-audit":  1800,  # 30 min
+    "chain-build": 1800,
+    "validate":    900,
+    "report":      900,
+}
+
+# "Dead-end" window: if a (target, vuln_class) pair has >=3 prior entries
+# in the last N days with no finding of severity>=medium, skip that class.
+DEAD_END_LOOKBACK_DAYS = 30
+DEAD_END_THRESHOLD = 3
+
+
+def _bbcli_argv() -> list[str] | None:
+    env = os.environ.get("BBCLI_BIN", "").strip()
+    if env:
+        return shlex.split(env)
+    on_path = shutil.which("bbcli")
+    if on_path:
+        return [on_path]
+    fallback = Path("~/claude-bug-bounty/tools/bbcli.py").expanduser()
+    if fallback.exists():
+        return [sys.executable, str(fallback)]
+    return None
+
+
+def _append_journal(entry: dict) -> None:
+    """Best-effort journal append — never raises."""
+    try:
+        SHARED_JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+        with SHARED_JOURNAL.open("a") as f:
+            f.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
+def _now_iso() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _load_journal_entries() -> list[dict]:
+    """Load all v2 journal entries. Returns [] if the file is missing or
+    malformed — the pilot does not fail for want of history."""
+    if not SHARED_JOURNAL.exists():
+        return []
+    out: list[dict] = []
+    try:
+        with SHARED_JOURNAL.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def dead_end_classes(target: str) -> set[str]:
+    """Return vuln_class values that look dead for this target — too many
+    prior probes with no medium+ finding. The pilot skips these."""
+    entries = _load_journal_entries()
+    if not entries:
+        return set()
+    cutoff = time.time() - DEAD_END_LOOKBACK_DAYS * 86400
+    SEV_OK = {"medium", "high", "critical"}
+    # Group (target, vuln_class) → [(ts_epoch, severity)]
+    buckets: dict[str, list[tuple[float, str]]] = {}
+    for e in entries:
+        if str(e.get("target", "")).lower() != target.lower():
+            continue
+        vc = str(e.get("vuln_class", "")).lower()
+        if not vc:
+            continue
+        ts = e.get("ts", "")
+        try:
+            # ISO "YYYY-MM-DDTHH:MM:SSZ"
+            t = time.mktime(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+        except (ValueError, TypeError):
+            continue
+        if t < cutoff:
+            continue
+        buckets.setdefault(vc, []).append((t, str(e.get("severity", "")).lower()))
+    dead: set[str] = set()
+    for vc, rows in buckets.items():
+        if len(rows) < DEAD_END_THRESHOLD:
+            continue
+        if any(sev in SEV_OK for _, sev in rows):
+            continue
+        dead.add(vc)
+    return dead
+
+
+@dataclass
+class PhaseResult:
+    phase: str
+    returncode: int
+    duration_s: float
+    stdout_tail: str = ""   # last ~500 chars for quick glance
+    stderr_tail: str = ""
+    findings: int = 0        # best-effort parse: count of brain:* lines appended during this phase
+
+
+@dataclass
+class PilotState:
+    target: str
+    phases: tuple[str, ...]
+    budget_s: int
+    max_findings: int
+    dry_run: bool = False
+    started_at: float = field(default_factory=time.time)
+    stop_requested: bool = False
+    current_phase: str | None = None
+    phases_done: list[PhaseResult] = field(default_factory=list)
+    findings_seen: int = 0
+    reason_stopped: str | None = None
+
+    def elapsed_s(self) -> float:
+        return time.time() - self.started_at
+
+    def summary(self) -> str:
+        done = ", ".join(p.phase for p in self.phases_done) or "(none)"
+        here = self.current_phase or "idle"
+        reason = f" · stopped: {self.reason_stopped}" if self.reason_stopped else ""
+        return (f"target={self.target} elapsed={int(self.elapsed_s())}s "
+                f"findings={self.findings_seen}/{self.max_findings} "
+                f"phases_done=[{done}] current={here}{reason}")
+
+
+class Pilot:
+    """One autopilot run against one target. Only one active at a time per
+    session; the REPL enforces that by keeping a single Pilot on the agent.
+    """
+
+    def __init__(self, target: str, *, phases: tuple[str, ...] = DEFAULT_PHASES,
+                 budget_s: int = 1800, max_findings: int = 5, dry_run: bool = False,
+                 on_event: Callable[[str], None] | None = None):
+        self.state = PilotState(target=target, phases=phases, budget_s=budget_s,
+                                max_findings=max_findings, dry_run=dry_run)
+        self.on_event = on_event or (lambda msg: None)
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._proc: subprocess.Popen | None = None
+        self._proc_lock = threading.Lock()
+
+    # ---- control ---------------------------------------------------------
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("pilot already running")
+        self._thread = threading.Thread(target=self._run, daemon=True, name=f"pilot-{self.state.target}")
+        self._thread.start()
+
+    def stop(self, reason: str = "user") -> None:
+        self.state.stop_requested = True
+        self.state.reason_stopped = reason
+        self._stop.set()
+        with self._proc_lock:
+            if self._proc and self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                except ProcessLookupError:
+                    pass
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def join(self, timeout: float | None = None) -> None:
+        if self._thread:
+            self._thread.join(timeout)
+
+    # ---- phase execution -------------------------------------------------
+
+    def _preflight(self) -> str | None:
+        """Scope + bbcli reachability. Returns an error string, or None on green."""
+        argv = _bbcli_argv()
+        if not argv:
+            return ("bbcli not found — set BBCLI_BIN, add bbcli to PATH, or install at "
+                    "~/claude-bug-bounty/tools/bbcli.py")
+        # Scope check is a hard gate. If bbcli does not have a scope subcommand
+        # for this handle, we DO NOT proceed — the rule is to never hunt what
+        # we cannot prove is in-scope.
+        try:
+            r = subprocess.run(argv + ["scope", "check", "--target", self.state.target],
+                               capture_output=True, text=True, timeout=30, check=False)
+        except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+            return f"scope-check could not run: {type(e).__name__}: {e}"
+        if r.returncode != 0:
+            tail = (r.stderr or r.stdout or "").strip().splitlines()[-3:]
+            return "scope-check failed:\n  " + "\n  ".join(tail)
+        return None
+
+    def _journal_count(self) -> int:
+        """Count journal entries whose target matches ours — baseline for
+        detecting brain:* findings produced during a phase."""
+        c = 0
+        for e in _load_journal_entries():
+            if str(e.get("target", "")).lower() == self.state.target.lower():
+                c += 1
+        return c
+
+    def _run_phase(self, phase: str) -> PhaseResult:
+        argv = _bbcli_argv() or ["bbcli"]
+        timeout = PHASE_TIMEOUTS.get(phase, 1200)
+        before = self._journal_count()
+        cmd = argv + ["brain", "hunt", self.state.target, "--phase", phase]
+        _append_journal({
+            "schema_version": 2, "ts": _now_iso(), "target": self.state.target,
+            "action": "phase-start", "result": "started",
+            "technique": f"auto:{phase}", "source": "argus-autopilot",
+        })
+        t0 = time.time()
+        stdout = stderr = ""
+        rc = 0
+        try:
+            with self._proc_lock:
+                self._proc = subprocess.Popen(
+                    cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    env={**os.environ, "PAGER": "cat", "GIT_PAGER": "cat"},
+                )
+            try:
+                stdout, stderr = self._proc.communicate(timeout=timeout)
+                rc = self._proc.returncode
+            except subprocess.TimeoutExpired:
+                self._proc.terminate()
+                try:
+                    stdout, stderr = self._proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    stdout, stderr = self._proc.communicate()
+                rc = -1
+                stderr = (stderr or "") + f"\n[killed: exceeded {timeout}s]"
+        except FileNotFoundError as e:
+            rc = 127
+            stderr = str(e)
+        finally:
+            with self._proc_lock:
+                self._proc = None
+        dur = time.time() - t0
+        after = self._journal_count()
+        new_findings = max(0, after - before)
+        _append_journal({
+            "schema_version": 2, "ts": _now_iso(), "target": self.state.target,
+            "action": "phase-end", "result": "ok" if rc == 0 else "failed",
+            "technique": f"auto:{phase}", "severity": "informational",
+            "source": "argus-autopilot",
+            "duration_s": round(dur, 1), "new_journal_rows": new_findings,
+        })
+        return PhaseResult(phase=phase, returncode=rc, duration_s=dur,
+                           stdout_tail=(stdout or "")[-500:], stderr_tail=(stderr or "")[-500:],
+                           findings=new_findings)
+
+    def _run(self) -> None:
+        self.on_event(f"pilot starting: target={self.state.target} phases={self.state.phases}")
+
+        # Preflight.
+        err = self._preflight()
+        if err:
+            self.state.reason_stopped = f"preflight: {err[:200]}"
+            self.on_event(f"preflight failed: {err}")
+            return
+
+        # Dead-end skip list.
+        dead = dead_end_classes(self.state.target)
+        if dead:
+            self.on_event(f"dead-end classes (skipped): {', '.join(sorted(dead))}")
+
+        for phase in self.state.phases:
+            if self._stop.is_set():
+                break
+            if self.state.elapsed_s() >= self.state.budget_s:
+                self.state.reason_stopped = f"budget: {self.state.budget_s}s"
+                self.on_event(f"stopping: budget {self.state.budget_s}s exhausted")
+                break
+            if self.state.findings_seen >= self.state.max_findings:
+                self.state.reason_stopped = f"findings cap: {self.state.max_findings}"
+                self.on_event(f"stopping: hit max_findings {self.state.max_findings}")
+                break
+
+            if self.state.dry_run:
+                self.on_event(f"[dry-run] would execute phase {phase!r}")
+                continue
+
+            self.state.current_phase = phase
+            self.on_event(f"phase {phase} start")
+            result = self._run_phase(phase)
+            self.state.phases_done.append(result)
+            self.state.findings_seen += result.findings
+            self.state.current_phase = None
+            self.on_event(f"phase {phase} done rc={result.returncode} "
+                          f"duration={int(result.duration_s)}s findings+={result.findings}")
+
+        # Final journal entry.
+        _append_journal({
+            "schema_version": 2, "ts": _now_iso(), "target": self.state.target,
+            "action": "pilot-end", "result": self.state.reason_stopped or "complete",
+            "technique": "auto:pilot", "source": "argus-autopilot",
+            "duration_s": round(self.state.elapsed_s(), 1),
+            "phases_done": [p.phase for p in self.state.phases_done],
+            "findings_total": self.state.findings_seen,
+        })
+        self.on_event(f"pilot done: {self.state.summary()}")

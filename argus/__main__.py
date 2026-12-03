@@ -31,6 +31,13 @@ from argus.ui import THEME, TerminalUI, fmt_k, fmt_secs, prefill_rate
 
 COMMANDS = {
     "help": "show this help",
+    "mode": "show or set REPL mode: /mode [ai|bbcli]  (non-slash lines go to the model or to bbcli)",
+    "bb": "pass a bbcli command through: /bb brain hunt <handle>  (works in both modes)",
+    "ai": "send a one-shot message to the model from bbcli mode: /ai <question>",
+    "finding": "record a finding and mirror it to the shared journal: /finding <severity> <vuln_class> <title>",
+    "health": "check backend + bbcli + journal reachability",
+    "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
+    "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -47,6 +54,52 @@ COMMANDS = {
     "reasoning": "expand/collapse the model's thinking (same as Ctrl+O)",
     "quit": "exit (the session is saved)",
 }
+
+# Shared v2 journal that bbcli, bbcli-brain, and the leaderboard all read.
+# A /finding writes here with technique=argus:<model>, so the leaderboard
+# counts argus wins alongside brain-engine probes.
+SHARED_JOURNAL = Path("~/.claude-bug-bounty/hunt_journal.jsonl").expanduser()
+
+# Resolution order for the bbcli CLI (see /bb and /health):
+#   BBCLI_BIN env var → bbcli on PATH → python3 ~/claude-bug-bounty/tools/bbcli.py
+def bbcli_argv() -> list[str] | None:
+    env = os.environ.get("BBCLI_BIN", "").strip()
+    if env:
+        return env.split()
+    import shutil
+    on_path = shutil.which("bbcli")
+    if on_path:
+        return [on_path]
+    fallback = Path("~/claude-bug-bounty/tools/bbcli.py").expanduser()
+    if fallback.exists():
+        return [sys.executable, str(fallback)]
+    return None
+
+
+# Qwen3 variant → argus profile. Model names from LM Studio that match one
+# of these substrings get auto-routed; "pentest" wins when both match
+# (a coder tag is a stronger signal than a generic obliterated/uncensored
+# model, but any -coder- in the name beats pentest). The /model command
+# honors this, and so does the auto-swap in /health when it first learns
+# the active model.
+MODEL_PROFILE_RULES = [
+    ("coder", "coding"),      # qwen3-coder-* → coding
+    ("instruct", "coding"),   # qwen3-instruct-* → coding
+    ("obliterated", "pentest"),
+    ("uncensored", "pentest"),
+    ("abliterated", "pentest"),
+]
+
+
+def profile_for_model(model_id: str) -> str | None:
+    """Pick the argus profile best matching an LM Studio model id, or None
+    when no rule fires. Caller decides whether to switch (it starts a new
+    session) or just display the recommendation."""
+    low = (model_id or "").lower()
+    for substring, profile in MODEL_PROFILE_RULES:
+        if substring in low:
+            return profile
+    return None
 
 PROMPT_STYLE = Style.from_dict({
     "prompt": "#c084fc bold",
@@ -96,7 +149,7 @@ def toolbar(agent: Agent):
             title = title[:39] + "…"
         kv = " · <dim>kv saved</dim>" if agent.kv_enabled else ""
         return HTML(
-            f" <key>argus</key> · {_esc(title)} · ctx <bar>{bar}</bar> "
+            f" <key>argus</key> · mode <key>{agent.mode}</key> · {_esc(title)} · ctx <bar>{bar}</bar> "
             f"{fmt_k(c.tokens)}/{fmt_k(cfg.soft_limit)} · effort <key>{agent.effort}</key>{kv} ")
     return render
 
@@ -181,13 +234,244 @@ def pick_session(agent: Agent, console: Console) -> str | None:
 
 # -- commands -----------------------------------------------------------------
 
+def _health_check(agent: Agent, console: Console) -> None:
+    """One-screen status: backend reachable, bbcli resolvable, shared journal
+    writable, active model and its recommended profile. Does not make
+    chat requests — pure probe."""
+    from argus.client import LlamaClient, LMStudioClient
+    import shutil
+    t = Table(box=None, padding=(0, 2))
+    t.add_column("", style="muted")
+    t.add_column("", style="accent")
+    t.add_column("", style="muted")
+    cfg = agent.cfg
+
+    # Backend
+    client = agent.client
+    reachable = False
+    try:
+        reachable = client.health()
+    except Exception:
+        pass
+    status = "[ok]ok[/]" if reachable else "[err]unreachable[/]"
+    t.add_row("backend", f"{cfg.backend} @ {cfg.server_url}", status)
+
+    # Active model (lmstudio only lists; llama-server advertises via /props)
+    model_id = ""
+    if isinstance(client, LMStudioClient) and reachable:
+        try:
+            models = client.list_models()
+            t.add_row("loaded models", ", ".join(models[:5]) or "(none)", "")
+            model_id = getattr(client, "model", "") or (models[0] if models else "")
+            if model_id:
+                rec = profile_for_model(model_id)
+                hint = f"suggests profile [accent]{rec}[/]" if rec else "no profile hint"
+                t.add_row("active model", model_id, hint)
+        except Exception as e:
+            t.add_row("models", "", f"[err]{e}[/]")
+    elif isinstance(client, LlamaClient) and reachable:
+        try:
+            p = client.props()
+            n_ctx = p.get("default_generation_settings", {}).get("n_ctx", 0)
+            t.add_row("llama n_ctx", str(n_ctx), "")
+        except Exception:
+            pass
+
+    # bbcli resolution
+    argv = bbcli_argv()
+    if argv:
+        t.add_row("bbcli", " ".join(argv), "[ok]found[/]")
+    else:
+        t.add_row("bbcli", "(not found)",
+                  "[err]set BBCLI_BIN or install at ~/claude-bug-bounty/tools/bbcli.py[/]")
+
+    # Shared journal
+    jpath = SHARED_JOURNAL
+    jok = "[ok]writable[/]" if (jpath.parent.exists() or jpath.parent.parent.exists()) else "[err]parent missing[/]"
+    try:
+        n = sum(1 for _ in jpath.open()) if jpath.exists() else 0
+        t.add_row("shared journal", f"{jpath} ({n} entries)", jok)
+    except OSError as e:
+        t.add_row("shared journal", str(jpath), f"[err]{e}[/]")
+
+    # Mode + profile
+    t.add_row("mode", agent.mode, "")
+    t.add_row("profile", agent.profile.name, f"effort={agent.effort}")
+
+    console.print(Padding(t, (0, 0, 0, 2)))
+
+
+def _handle_model(agent: Agent, arg: str, console: Console) -> None:
+    """List loaded LM Studio models, or hot-swap to one by id.
+    No-op on the llama backend (one model is baked into the server)."""
+    from argus.client import LMStudioClient
+    client = agent.client
+    if not isinstance(client, LMStudioClient):
+        console.print("  [muted]/model is only for the lmstudio backend; "
+                      "llama-server pins one model at startup.[/]")
+        return
+    if not arg:
+        try:
+            models = client.list_models()
+        except Exception as e:
+            console.print(f"  [err]Could not list models: {e}[/]")
+            return
+        if not models:
+            console.print("  [muted]No models loaded in LM Studio.[/]")
+            return
+        active = getattr(client, "model", None) or models[0]
+        t = Table(box=None, padding=(0, 2))
+        t.add_column("", style="muted")
+        t.add_column("", style="accent")
+        t.add_column("", style="muted")
+        for m in models:
+            marker = "●" if m == active else " "
+            rec = profile_for_model(m)
+            t.add_row(marker, m, f"→ profile {rec}" if rec else "")
+        console.print(Padding(t, (0, 0, 0, 2)))
+        return
+    # Swap.
+    want = arg.strip()
+    try:
+        available = client.list_models()
+    except Exception as e:
+        console.print(f"  [err]Could not list models: {e}[/]")
+        return
+    if want not in available:
+        console.print(f"  [err]{want!r} is not loaded in LM Studio.[/] [muted]Load it first.[/]")
+        return
+    client.model = want
+    console.print(f"  [ok]Active model:[/] [accent]{want}[/]")
+    rec = profile_for_model(want)
+    if rec and rec in PROFILES and rec != agent.profile.name:
+        console.print(f"  [muted]Recommended profile for this model: [/]"
+                      f"[accent]{rec}[/] [muted]— /profile {rec} to switch (starts a new session)[/]")
+
+
+def _show_settings(agent: Agent, console: Console) -> None:
+    """One-screen dump of the live config — shows what /mode, /model,
+    /profile, /effort are currently set to, plus limits and paths the
+    user would otherwise have to grep config.py for."""
+    cfg = agent.cfg
+    client = agent.client
+    model_id = getattr(client, "model", None) or "(backend-pinned)"
+    t = Table(box=None, padding=(0, 2))
+    t.add_column("", style="muted")
+    t.add_column("", style="accent")
+    for k, v in [
+        ("mode", agent.mode),
+        ("backend", cfg.backend),
+        ("server_url", cfg.server_url),
+        ("active model", model_id),
+        ("profile", agent.profile.name),
+        ("reasoning effort", agent.effort),
+        ("temperature", str(cfg.temperature)),
+        ("soft limit (tokens)", f"{cfg.soft_limit:,}"),
+        ("hard limit (tokens)", f"{cfg.hard_limit:,}"),
+        ("bash timeout (s)", str(cfg.bash_timeout)),
+        ("auto-allow tools", ", ".join(cfg.auto_allow)),
+        ("home dir", str(cfg.home_dir)),
+        ("shared journal", str(SHARED_JOURNAL)),
+    ]:
+        t.add_row(k, v)
+    console.print(Padding(t, (0, 0, 0, 2)))
+
+
+def _run_bbcli(arg: str, console: Console) -> None:
+    """Shell out to bbcli and stream output to the terminal. Used by /bb and
+    by bbcli-mode's non-slash dispatch."""
+    import shlex, subprocess
+    argv = bbcli_argv()
+    if argv is None:
+        console.print("  [err]bbcli not found[/] [muted]— set BBCLI_BIN or install at ~/claude-bug-bounty/tools/bbcli.py[/]")
+        return
+    full = argv + shlex.split(arg) if arg else argv + ["--help"]
+    try:
+        # Stream directly to the parent's stdout/stderr so colors and long
+        # output work the same as bbcli in a normal shell.
+        subprocess.run(full, check=False)
+    except FileNotFoundError:
+        console.print(f"  [err]Could not run bbcli: {full[0]} not executable[/]")
+    except KeyboardInterrupt:
+        console.print("  [muted]bbcli interrupted[/]")
+
+
+def _write_shared_finding(agent: Agent, severity: str, vuln_class: str,
+                          title: str, console: Console) -> None:
+    """Append one finding to the shared v2 journal that bbcli + the README
+    leaderboard read. Technique is argus:<model|backend> so these entries
+    are distinguishable from brain:* probes but counted together.
+    """
+    import json, time
+    client = getattr(agent, "client", None)
+    model = getattr(client, "model", None) or agent.cfg.backend
+    technique = f"argus:{model}"
+    sev_map = {"info": "informational", "informational": "informational",
+               "low": "low", "med": "medium", "medium": "medium",
+               "high": "high", "crit": "critical", "critical": "critical"}
+    sev = sev_map.get(severity.lower())
+    if not sev:
+        console.print(f"  [err]Unknown severity {severity!r}[/] [muted]— info|low|medium|high|critical[/]")
+        return
+    entry = {
+        "schema_version": 2,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "session_id": agent.session_id,
+        "target": os.path.basename(os.getcwd()),  # best-effort — the engagement folder
+        "action": "finding",
+        "result": "recorded",
+        "technique": technique,
+        "severity": sev,
+        "vuln_class": vuln_class,
+        "title": title,
+        "source": "argus",
+    }
+    try:
+        SHARED_JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+        with SHARED_JOURNAL.open("a") as f:
+            f.write(json.dumps(entry) + "\n")
+        console.print(f"  [ok]Logged[/] [accent]{sev}[/] [muted]/[/] [accent]{vuln_class}[/] "
+                      f"[muted]→ {SHARED_JOURNAL}[/]")
+    except OSError as e:
+        console.print(f"  [err]Could not append to {SHARED_JOURNAL}: {e}[/]")
+
+
 def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) -> bool:
     """Returns False to exit."""
     cmd, _, arg = line[1:].partition(" ")
     arg = arg.strip()
     if cmd in ("quit", "exit", "q"):
         return False
-    if cmd == "help":
+    if cmd == "mode":
+        from argus.config import MODES
+        if not arg:
+            console.print(f"  Mode: [accent]{agent.mode}[/]  [muted]({' / '.join(MODES)})[/]")
+        elif arg not in MODES:
+            console.print(f"  [err]Unknown mode. Choose: {' / '.join(MODES)}[/]")
+        else:
+            agent.mode = arg
+            console.print(f"  [ok]Mode:[/] [accent]{arg}[/] "
+                          f"[muted]— {'LLM-driven (type questions)' if arg == 'ai' else 'bbcli shell (non-slash lines run bbcli)'}[/]")
+    elif cmd == "bb":
+        _run_bbcli(arg, console)
+    elif cmd == "ai":
+        if not arg:
+            console.print("  [err]Usage: /ai <question>[/]")
+        else:
+            run_turn(agent, arg, ui, console)
+    elif cmd == "finding":
+        parts = arg.split(None, 2)
+        if len(parts) < 3:
+            console.print("  [err]Usage: /finding <severity> <vuln_class> <title>[/]")
+        else:
+            _write_shared_finding(agent, parts[0], parts[1], parts[2], console)
+    elif cmd == "health":
+        _health_check(agent, console)
+    elif cmd == "model":
+        _handle_model(agent, arg, console)
+    elif cmd == "settings":
+        _show_settings(agent, console)
+    elif cmd == "help":
         t = Table(box=None, padding=(0, 2))
         t.add_column(style="accent")
         t.add_column(style="muted")
@@ -327,6 +611,8 @@ def main() -> None:
     ap.add_argument("--url", help="backend URL (default from config)")
     ap.add_argument("--backend", choices=("llama", "lmstudio"),
                     help="which backend to drive (default from config)")
+    ap.add_argument("--mode", choices=("ai", "bbcli"),
+                    help="start in ai (LLM-driven) or bbcli (CLI shell) mode")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")
@@ -349,6 +635,8 @@ def main() -> None:
         cfg.reasoning_effort = args.effort
     if args.profile:
         cfg.profile = args.profile
+    if args.mode:
+        cfg.mode = args.mode
 
     console = Console(highlight=False, theme=THEME)
     if cfg.backend == "lmstudio":
@@ -365,6 +653,21 @@ def main() -> None:
     if n_ctx and cfg.hard_limit > n_ctx:
         cfg.hard_limit = n_ctx - cfg.max_output_tokens
         cfg.soft_limit = min(cfg.soft_limit, cfg.hard_limit)
+    # Per-model profile hint at launch time: if the active LM Studio model
+    # names itself as a coder/pentest variant, surface the recommendation
+    # without touching the profile (profile swap starts a new session; we
+    # don't do that automatically for a resumed session).
+    if isinstance(client, LMStudioClient):
+        try:
+            models = client.list_models()
+            active = getattr(client, "model", None) or (models[0] if models else "")
+            rec = profile_for_model(active) if active else None
+            if rec and rec != cfg.profile:
+                console.print(f"  [muted]Model[/] [accent]{active}[/] [muted]suggests profile[/] "
+                              f"[accent]{rec}[/] [muted]— currently on[/] [accent]{cfg.profile}[/] "
+                              f"[muted]([/]/profile {rec}[muted] to switch)[/]")
+        except Exception:
+            pass
 
     ui = TerminalUI(console)
     perms = Permissions(cfg.auto_allow, ui.ask_permission, yolo=args.yolo)
@@ -416,7 +719,10 @@ def main() -> None:
                             bottom_toolbar=toolbar(agent), style=PROMPT_STYLE)
     while True:
         try:
-            line = session.prompt([("class:prompt", "\n❯ ")],
+            # Prompt prefix shows the current mode so the user never guesses
+            # whether a typed line will hit the model or shell out to bbcli.
+            prefix = f"\n{agent.mode}❯ "
+            line = session.prompt([("class:prompt", prefix)],
                                   prompt_continuation=lambda w, n, s: "  ").strip()
         except KeyboardInterrupt:
             continue
@@ -432,7 +738,11 @@ def main() -> None:
                 ui.clear_status()
                 console.print(f"  [err]{type(e).__name__}: {e}[/]")
             continue
-        run_turn(agent, line, ui, console)
+        # Non-slash dispatch depends on mode.
+        if agent.mode == "bbcli":
+            _run_bbcli(line, console)
+        else:
+            run_turn(agent, line, ui, console)
     agent.save()
     # Finish writing the KV cache before we exit (a daemon thread would be killed
     # mid-write, leaving a corrupt file), but show that we're waiting.

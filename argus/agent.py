@@ -135,6 +135,10 @@ class Agent:
         # Profile baseline effort unless config/env set one explicitly; a CLI
         # --effort still overrides this (applied in __main__ after construction).
         self.effort = self.profile.effort or cfg.reasoning_effort
+        # REPL mode: "ai" (default LLM-driven) or "bbcli" (every non-slash line
+        # shells out to bbcli). __main__ reads this to decide dispatch, and
+        # persists it across session resume via to_dict/from_dict.
+        self.mode = cfg.mode
         self.store = SessionStore(cfg.sessions_dir)
         # None = unknown until the first save; False once the server says unsupported.
         self.kv_enabled: bool | None = None if cfg.kv_cache else False
@@ -174,7 +178,7 @@ class Agent:
             "id": self.session_id, "title": self.title, "cwd": os.getcwd(),
             "created": self.created, "profile": self.profile.name,
             "system_prompt": c.system_prompt, "messages": list(c.messages),
-            "effort": self.effort, "compactions": c.compactions,
+            "effort": self.effort, "mode": self.mode, "compactions": c.compactions,
             "server_tokens": c.tokens, "base_tokens": c.base_tokens,
             "kv": kv_filename(self.session_id) if self._kv_saved_len else None,
         }
@@ -232,6 +236,7 @@ class Agent:
         self.title = d.get("title", "")
         self.created = d.get("created") or time.time()
         self.effort = d.get("effort", self.effort)
+        self.mode = d.get("mode", self.mode)
         self.profile = get_profile(d.get("profile", self.profile.name))
         # Keep the saved system prompt, not a fresh one: identical prefix = cache hit.
         self.conv = Conversation(d["system_prompt"])

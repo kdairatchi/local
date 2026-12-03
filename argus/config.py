@@ -25,9 +25,11 @@ ENV_MAP = {
     "ARGUS_BASH_TIMEOUT": "bash_timeout",
     "ARGUS_BACKEND": "backend",
     "ARGUS_API_KEY": "api_key",
+    "ARGUS_MODE": "mode",
 }
 
 BACKENDS = ("llama", "lmstudio")
+MODES = ("ai", "bbcli")
 
 # Per-backend defaults for server_url when the user has not set one. We keep
 # a single `server_url` field so the LlamaClient/LMStudioClient split stays
@@ -40,6 +42,12 @@ DEFAULT_URLS = {
 
 @dataclass
 class Config:
+    # REPL mode:
+    #   "ai"    — the normal LLM-driven agent (every non-slash line goes to the model)
+    #   "bbcli" — every non-slash line is passed to the bbcli workspace CLI and its
+    #             output streams back. Still supports slash commands (/mode, /bb, /ai, …)
+    # Toggle at runtime with /mode.
+    mode: str = "ai"
     # Which backend to drive: "llama" (llama-server) or "lmstudio"
     # (LM Studio's OpenAI-compatible endpoint).
     backend: str = "llama"
@@ -161,6 +169,8 @@ def load_config(path: Path | None = None) -> Config:
         raise ValueError(f"reasoning_effort must be one of {EFFORT_LEVELS}")
     if cfg.backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {cfg.backend!r}")
+    if cfg.mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}, got {cfg.mode!r}")
     # Auto-swap server_url only if the user left it at the llama default.
     # A user who explicitly set an llama URL while on lmstudio gets an
     # explanatory error elsewhere (health check will fail), not a silent swap.

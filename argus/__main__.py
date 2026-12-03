@@ -40,6 +40,8 @@ COMMANDS = {
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus]",
     "auto": "autonomous hunt pilot: /auto <handle> [--phases a,b] [--budget 1800] [--max-findings 5] [--dry-run] · /auto status · /auto stop",
+    "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
+    "cron": "register an autopilot run in CronLord: /cron <handle> <schedule> [--budget N] [--max-findings N] · /cron health",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -235,6 +237,113 @@ def pick_session(agent: Agent, console: Console) -> str | None:
 
 
 # -- commands -----------------------------------------------------------------
+
+def _handle_pick(arg: str, console: Console) -> None:
+    """/pick [--limit N] — rank handles by real journal evidence.
+
+    No static class preferences; the ranking formula weights:
+      payout_rate * 10 + min(freshness_h/24, 7) - dead_classes * 1.5
+    """
+    import shlex
+    from argus.target_picker import rank
+    tokens = shlex.split(arg) if arg else []
+    limit = 10
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--limit" and i + 1 < len(tokens):
+            try:
+                limit = int(tokens[i + 1])
+            except ValueError:
+                console.print(f"  [err]--limit expects int, got {tokens[i+1]!r}[/]")
+                return
+            i += 2; continue
+        console.print(f"  [err]Unknown /pick flag {t!r}[/]")
+        return
+
+    scored = rank()
+    if not scored:
+        console.print("  [muted]No journal evidence yet, and bbcli target recommend returned nothing.[/]")
+        return
+    t = Table(box=None, padding=(0, 2))
+    for col in ("handle", "score", "pay/hr", "fresh", "dead", "wins", "reason"):
+        t.add_column(col, style="muted")
+    for s in scored[:limit]:
+        t.add_row(*s.to_row())
+    console.print(Padding(t, (0, 0, 0, 2)))
+    console.print(f"  [muted]{len(scored)} candidates · window 30d · "
+                  f"/auto {scored[0].handle}  to launch the top pick[/]")
+
+
+def _handle_cron(agent: Agent, arg: str, console: Console) -> None:
+    """/cron health              — check CronLord reachable + token present
+       /cron <handle> <schedule> [flags]
+                                 — upsert a scheduled autopilot run
+
+    Examples:
+       /cron mapbox '@daily'
+       /cron mapbox '0 3 * * *' --budget 3600 --max-findings 10
+    """
+    import shlex
+    from argus import cronlord
+
+    tokens = shlex.split(arg) if arg else []
+    if not tokens:
+        console.print("  [err]Usage: /cron <handle> <schedule> [flags]  or  /cron health[/]")
+        return
+    if tokens[0] == "health":
+        ok, status = cronlord.health()
+        ep = cronlord.resolve_endpoint()
+        mark = "[ok]" if ok else "[err]"
+        console.print(f"  {mark}{status}[/] [muted]@ {ep.url} · "
+                      f"token {'set' if ep.token else 'MISSING'}[/]")
+        return
+
+    if len(tokens) < 2:
+        console.print("  [err]Usage: /cron <handle> <schedule> [flags][/]")
+        return
+    handle, schedule = tokens[0], tokens[1]
+
+    budget_s = 1800
+    max_findings = 5
+    phases_csv = "recon,code-audit,chain-build"
+    i = 2
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--budget" and i + 1 < len(tokens):
+            budget_s = int(tokens[i + 1]); i += 2; continue
+        if t == "--max-findings" and i + 1 < len(tokens):
+            max_findings = int(tokens[i + 1]); i += 2; continue
+        if t == "--phases" and i + 1 < len(tokens):
+            phases_csv = tokens[i + 1]; i += 2; continue
+        console.print(f"  [err]Unknown /cron flag {t!r}[/]")
+        return
+
+    argus_cmd = cronlord.argus_binary()
+    # CronLord's shell runner expects one string. Safe here because handle is
+    # user-supplied in the REPL only.
+    full_cmd = (f"{argus_cmd} --backend {agent.cfg.backend} "
+                f"--auto {shlex.quote(handle)} "
+                f"--auto-budget {budget_s} "
+                f"--auto-max-findings {max_findings} "
+                f"--auto-phases {shlex.quote(phases_csv)}")
+    job_id = f"argus.auto.{handle}".replace("/", "_")
+    try:
+        job = cronlord.register_pilot(
+            job_id=job_id,
+            name=f"argus autopilot · {handle}",
+            schedule=schedule,
+            command=full_cmd,
+            tags=["argus", "autopilot", f"target:{handle}"],
+            timeout_s=budget_s + 300,  # a little headroom for shutdown + KV flush
+        )
+    except cronlord.CronLordError as e:
+        console.print(f"  [err]CronLord: {e}[/]")
+        return
+    console.print(f"  [ok]Registered[/] [accent]{job.get('id', job_id)}[/] "
+                  f"[muted]schedule=[/][accent]{schedule}[/]")
+    console.print(f"  [muted]command: {full_cmd}[/]")
+
 
 def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
     """Dispatch /auto subcommands: start | status | stop.
@@ -664,6 +773,10 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _tail_journal(arg, console)
     elif cmd == "auto":
         _handle_auto(agent, arg, console)
+    elif cmd == "pick":
+        _handle_pick(arg, console)
+    elif cmd == "cron":
+        _handle_cron(agent, arg, console)
     elif cmd == "help":
         t = Table(box=None, padding=(0, 2))
         t.add_column(style="accent")

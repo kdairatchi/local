@@ -189,6 +189,9 @@ class Pilot:
         self._stop = threading.Event()
         self._proc: subprocess.Popen | None = None
         self._proc_lock = threading.Lock()
+        # Stack tokens populated at start() time from the fingerprint tool; the
+        # pilot thread reads them in _run_phase to pick per-phase runtime.
+        self.stack_tokens: set[str] = set()
 
     # ---- control ---------------------------------------------------------
 
@@ -251,6 +254,17 @@ class Pilot:
         timeout = PHASE_TIMEOUTS.get(phase, 1200)
         before = self._journal_count()
         cmd = argv + ["brain", "hunt", self.state.target, "--phase", phase]
+        # Stack-aware runtime override.
+        from argus.stack_routing import resolve_phase_runtime
+        runtime, matched = resolve_phase_runtime(phase, self.stack_tokens)
+        if runtime:
+            cmd += ["--runtime", runtime]
+            _append_journal({
+                "schema_version": 2, "ts": _now_iso(), "target": self.state.target,
+                "action": "runtime-override", "result": "applied",
+                "technique": f"auto:{phase}", "source": "argus-autopilot",
+                "runtime": runtime, "matched_token": matched,
+            })
         _append_journal({
             "schema_version": 2, "ts": _now_iso(), "target": self.state.target,
             "action": "phase-start", "result": "started",
@@ -311,6 +325,15 @@ class Pilot:
         dead = dead_end_classes(self.state.target)
         if dead:
             self.on_event(f"dead-end classes (skipped): {', '.join(sorted(dead))}")
+
+        # Fingerprint lookup → per-phase runtime hints.
+        try:
+            from argus.stack_routing import stack_tokens_for
+            self.stack_tokens = stack_tokens_for(self.state.target, timeout=30)
+            if self.stack_tokens:
+                self.on_event(f"stack tokens: {', '.join(sorted(self.stack_tokens))[:200]}")
+        except Exception as e:
+            self.on_event(f"fingerprint failed (continuing with default routing): {e}")
 
         for phase in self.state.phases:
             if self._stop.is_set():

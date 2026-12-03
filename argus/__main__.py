@@ -41,7 +41,9 @@ COMMANDS = {
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus]",
     "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] · /auto retro <handle>",
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
-    "cron": "register an autopilot run in CronLord: /cron <handle> <schedule> [--budget N] [--max-findings N] · /cron health",
+    "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop",
+    "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
+    "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron list · /cron delete <id> · /cron health",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -58,6 +60,30 @@ COMMANDS = {
     "reasoning": "expand/collapse the model's thinking (same as Ctrl+O)",
     "quit": "exit (the session is saved)",
 }
+
+# Mode-aware categorization for /help. Keys are section titles in display
+# order; values are (command_names, description). A command may appear in
+# more than one bucket. Anything not listed falls through to "Session".
+COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
+    ("Both modes · workspace integration",
+     ["bb", "finding", "journal", "pick", "digest", "health"],
+     "Workspace surface — bbcli passthrough, shared journal, picker, digest."),
+    ("Both modes · autopilot",
+     ["auto", "campaign", "cron"],
+     "Autonomous hunt driver, multi-target campaign, CronLord schedule."),
+    ("Both modes · settings",
+     ["mode", "model", "settings", "profile", "effort"],
+     "Flip between modes, swap model / profile, see live config."),
+    ("AI mode only",
+     ["compact", "context", "reasoning", "skills", "memory", "findings", "report"],
+     "Make sense only when there is an active LLM conversation."),
+    ("bbcli mode only",
+     ["ai"],
+     "/ai asks the model from bbcli mode without flipping modes."),
+    ("Session",
+     ["new", "sessions", "resume", "rename", "delete", "help", "quit"],
+     "Create / load / rename / delete saved sessions."),
+]
 
 # Shared v2 journal that bbcli, bbcli-brain, and the leaderboard all read.
 # A /finding writes here with technique=argus:<model>, so the leaderboard
@@ -238,6 +264,55 @@ def pick_session(agent: Agent, console: Console) -> str | None:
 
 # -- commands -----------------------------------------------------------------
 
+def _handle_digest(arg: str, console: Console) -> None:
+    """/digest [--limit N] — one table across every recently active handle,
+    combining the picker's score with each target's retro."""
+    import shlex
+    from argus.digest import build
+
+    tokens = shlex.split(arg) if arg else []
+    limit = 10
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--limit" and i + 1 < len(tokens):
+            try:
+                limit = int(tokens[i + 1])
+            except ValueError:
+                console.print(f"  [err]--limit expects int, got {tokens[i+1]!r}[/]")
+                return
+            i += 2; continue
+        console.print(f"  [err]Unknown /digest flag {t!r}[/]")
+        return
+
+    rows = build(limit=limit)
+    if not rows:
+        console.print("  [muted]No targets with recent activity.[/]")
+        return
+    t = Table(box=None, padding=(0, 2))
+    for col in ("handle", "score", "pay/hr", "fresh", "wins", "worked", "dead", "try-next"):
+        t.add_column(col, style="muted")
+    for r in rows:
+        t.add_row(
+            r.handle,
+            f"{r.score:.1f}",
+            f"{r.payout_rate:.1f}",
+            f"{r.freshness_h:.0f}h",
+            str(r.wins),
+            ", ".join(r.worked[:3]) or "·",
+            ", ".join(r.dead[:3]) or "·",
+            ", ".join(r.try_next[:3]) or "·",
+        )
+    console.print(Padding(t, (0, 0, 0, 2)))
+    err_rows = [r for r in rows if r.phase_errors]
+    if err_rows:
+        console.print("  [err]Hot phase errors:[/]")
+        for r in err_rows[:5]:
+            errs = ", ".join(f"{p}×{c}" for p, c in r.phase_errors)
+            console.print(f"    [accent]{r.handle}[/] [muted]— {errs}[/]")
+    console.print(f"  [muted]{len(rows)} targets · /auto {rows[0].handle} to launch top pick[/]")
+
+
 def _handle_pick(arg: str, console: Console) -> None:
     """/pick [--limit N] — rank handles by real journal evidence.
 
@@ -297,6 +372,46 @@ def _handle_cron(agent: Agent, arg: str, console: Console) -> None:
         mark = "[ok]" if ok else "[err]"
         console.print(f"  {mark}{status}[/] [muted]@ {ep.url} · "
                       f"token {'set' if ep.token else 'MISSING'}[/]")
+        return
+
+    if tokens[0] == "list":
+        try:
+            jobs = cronlord.list_jobs(tag_filter="argus")
+        except cronlord.CronLordError as e:
+            console.print(f"  [err]CronLord: {e}[/]")
+            return
+        if not jobs:
+            console.print("  [muted]No argus-tagged jobs registered.[/]")
+            return
+        t = Table(box=None, padding=(0, 2))
+        for col in ("id", "name", "schedule", "last_status", "next_run"):
+            t.add_column(col, style="muted")
+        for j in jobs:
+            t.add_row(
+                str(j.get("id", ""))[:40],
+                str(j.get("name", ""))[:38],
+                str(j.get("schedule", ""))[:20],
+                str(j.get("last_status", "") or "(none)")[:12],
+                str(j.get("next_run", "") or "")[:20],
+            )
+        console.print(Padding(t, (0, 0, 0, 2)))
+        console.print(f"  [muted]{len(jobs)} jobs · /cron delete <id> to remove · "
+                      f"/cron <handle> <sched> to add[/]")
+        return
+
+    if tokens[0] == "delete":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /cron delete <id>[/]")
+            return
+        try:
+            ok_del = cronlord.delete_job(tokens[1])
+        except cronlord.CronLordError as e:
+            console.print(f"  [err]CronLord: {e}[/]")
+            return
+        if ok_del:
+            console.print(f"  [ok]Deleted[/] [accent]{tokens[1]}[/]")
+        else:
+            console.print(f"  [muted]No job matching[/] {tokens[1]}")
         return
 
     if len(tokens) < 2:
@@ -829,15 +944,24 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_auto(agent, arg, console)
     elif cmd == "pick":
         _handle_pick(arg, console)
+    elif cmd == "digest":
+        _handle_digest(arg, console)
     elif cmd == "cron":
         _handle_cron(agent, arg, console)
+    elif cmd == "campaign":
+        _handle_campaign(agent, arg, console)
     elif cmd == "help":
-        t = Table(box=None, padding=(0, 2))
-        t.add_column(style="accent")
-        t.add_column(style="muted")
-        for name, desc in COMMANDS.items():
-            t.add_row("/" + name, desc)
-        console.print(Padding(t, (0, 0, 0, 2)))
+        console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
+                      f"[muted](flip with /mode)[/]")
+        for title, names, blurb in COMMAND_SECTIONS:
+            console.print(f"\n  [accent]{title}[/]  [muted]— {blurb}[/]")
+            t = Table(box=None, padding=(0, 2))
+            t.add_column(style="accent")
+            t.add_column(style="muted")
+            for name in names:
+                if name in COMMANDS:
+                    t.add_row("/" + name, COMMANDS[name])
+            console.print(Padding(t, (0, 0, 0, 2)))
     elif cmd in ("new", "clear"):
         agent.save()
         agent.new_session()

@@ -109,6 +109,48 @@ def register_pilot(job_id: str, name: str, schedule: str, command: str,
         raise CronLordError(f"invalid response body: {r.text[:200]}")
 
 
+def list_jobs(tag_filter: str | None = "argus") -> list[dict]:
+    """GET /api/jobs. With tag_filter, keep only jobs whose `tags` include it."""
+    ep = resolve_endpoint()
+    headers = {"X-CronLord-Admin-Token": ep.token} if ep.token else {}
+    try:
+        with _client(10) as c:
+            r = c.get(f"{ep.url.rstrip('/')}/api/jobs", headers=headers)
+    except httpx.HTTPError as e:
+        raise CronLordError(f"transport: {e}")
+    if r.status_code != 200:
+        raise CronLordError(f"HTTP {r.status_code}: {r.text[:300]}")
+    try:
+        data = r.json()
+    except json.JSONDecodeError:
+        raise CronLordError(f"invalid response: {r.text[:200]}")
+    jobs = data if isinstance(data, list) else data.get("jobs", [])
+    if tag_filter:
+        jobs = [j for j in jobs if tag_filter in (j.get("tags") or [])]
+    return jobs
+
+
+def delete_job(job_id: str) -> bool:
+    """DELETE /api/jobs/:id. Returns True if the daemon reported deleted=true."""
+    ep = resolve_endpoint()
+    if not ep.token:
+        raise CronLordError("CRONLORD_ADMIN_TOKEN is not set")
+    headers = {"X-CronLord-Admin-Token": ep.token}
+    try:
+        with _client(10) as c:
+            r = c.delete(f"{ep.url.rstrip('/')}/api/jobs/{job_id}", headers=headers)
+    except httpx.HTTPError as e:
+        raise CronLordError(f"transport: {e}")
+    if r.status_code == 404:
+        return False
+    if r.status_code != 200:
+        raise CronLordError(f"HTTP {r.status_code}: {r.text[:300]}")
+    try:
+        return bool(r.json().get("deleted", False))
+    except json.JSONDecodeError:
+        return True  # 200 but no body: assume success
+
+
 def argus_binary() -> str:
     """Best-effort absolute path to the argus entry the cron job should run.
     If uv-managed, prefer `uv run --directory <repo> argus`."""

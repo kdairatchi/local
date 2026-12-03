@@ -39,11 +39,11 @@ COMMANDS = {
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus] · /journal gc [--before Nd] [--keep N] [--dry-run]",
-    "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] · /auto retro <handle> · /auto report <handle> [--out path]",
+    "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] (replays crashed phases) · /auto retro <handle> · /auto report <handle> [--out path] · /auto config <handle>",
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
-    "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume",
+    "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
-    "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron list · /cron delete <id> · /cron health",
+    "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron delete <id> · /cron health",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -331,6 +331,73 @@ def _handle_campaign(agent: Agent, arg: str, console: Console) -> None:
         console.print("  [muted]Stop requested — pilots will stop their current phases.[/]")
         return
 
+    if head == "report":
+        # /campaign report [--out path]
+        # Rolls up one Markdown file spanning every handle the current
+        # (or most recent) campaign finished. Each handle gets its retro
+        # section built by _format_retro_section.
+        from argus.retro import compute as _retro_compute
+        from argus.autopilot import unfinished_campaign_handles
+        out_path = None
+        i = 1
+        while i < len(tokens):
+            if tokens[i] == "--out" and i + 1 < len(tokens):
+                out_path = Path(tokens[i + 1]).expanduser()
+                i += 2; continue
+            console.print(f"  [err]Unknown /campaign report flag {tokens[i]!r}[/]")
+            return
+        c = getattr(agent, "campaign", None)
+        if c and c.state.finished:
+            handles = list(c.state.finished)
+            mode_line = f"_mode={c.state.mode}_ · "
+        else:
+            info = unfinished_campaign_handles(max_age_h=72)
+            if not info:
+                console.print("  [muted]No campaign to report on (no recent campaign-start/end in the journal).[/]")
+                return
+            handles = info["finished"] or info["handles"]
+            mode_line = f"_mode={info['mode']}_ · "
+        if not handles:
+            console.print("  [muted]Campaign has no finished handles yet.[/]")
+            return
+        import datetime as _dt
+        ts = _dt.datetime.now().strftime("%Y-%m-%d")
+        out = out_path or Path.cwd() / f"argus-campaign-{ts}.md"
+        parts: list[str] = [
+            f"# Campaign report — {ts}",
+            "",
+            f"{mode_line}_handles={len(handles)}_",
+            "",
+        ]
+        # Per-handle retro sections.
+        total_wins = total_attempts = 0
+        for h in handles:
+            try:
+                r = _retro_compute(h)
+            except Exception:
+                continue
+            total_wins += r.total_wins
+            total_attempts += r.total_attempts
+            parts.append(f"## `{h}`")
+            parts.append("")
+            parts.append(_format_retro_section(h, r)
+                         .replace("## Hunt methodology", "### Hunt methodology")
+                         .replace("_Automated hunt over 30 days of journal evidence on ",
+                                  "_30-day retrospective on "))
+            parts.append("")
+        parts.insert(3, f"Totals across campaign: **{total_wins}** wins / "
+                        f"**{total_attempts}** probes over {len(handles)} handles.")
+        body = "\n".join(parts)
+        try:
+            out.write_text(body)
+        except OSError as e:
+            console.print(f"  [err]Could not write {out}: {e}[/]")
+            return
+        console.print(f"  [ok]Campaign report written:[/] {out} "
+                      f"[muted]({len(body):,} bytes · {len(handles)} handles · "
+                      f"{total_wins}/{total_attempts} wins)[/]")
+        return
+
     if head == "resume":
         from argus.autopilot import unfinished_campaign_handles
         info = unfinished_campaign_handles(max_age_h=48)
@@ -566,6 +633,41 @@ def _handle_cron(agent: Agent, arg: str, console: Console) -> None:
                       f"/cron <handle> <sched> to add[/]")
         return
 
+    if tokens[0] == "maintenance":
+        # Register two housekeeping jobs — a morning digest and a nightly
+        # journal GC — in one call. Both schedules use cron syntax and are
+        # overridable by passing --digest-schedule / --gc-schedule.
+        digest_sched = "0 8 * * *"
+        gc_sched = "0 4 * * *"
+        i = 1
+        while i < len(tokens):
+            t = tokens[i]
+            if t == "--digest-schedule" and i + 1 < len(tokens):
+                digest_sched = tokens[i + 1]; i += 2; continue
+            if t == "--gc-schedule" and i + 1 < len(tokens):
+                gc_sched = tokens[i + 1]; i += 2; continue
+            console.print(f"  [err]Unknown /cron maintenance flag {t!r}[/]")
+            return
+        argus_cmd = cronlord.argus_binary()
+        jobs = [
+            ("argus.maint.digest", "argus · morning digest", digest_sched,
+             f"{argus_cmd} --digest --digest-limit 10", ["argus", "maintenance", "digest"]),
+            ("argus.maint.journal-gc", "argus · nightly journal GC", gc_sched,
+             f"{argus_cmd} --journal-gc --journal-gc-before 90d", ["argus", "maintenance", "gc"]),
+        ]
+        for jid, name, sched, cmdstr, tags in jobs:
+            try:
+                job = cronlord.register_pilot(
+                    job_id=jid, name=name, schedule=sched,
+                    command=cmdstr, tags=tags, timeout_s=1800,
+                )
+            except cronlord.CronLordError as e:
+                console.print(f"  [err]{jid}: {e}[/]")
+                continue
+            console.print(f"  [ok]Registered[/] [accent]{job.get('id', jid)}[/] "
+                          f"[muted]schedule=[/][accent]{sched}[/]")
+        return
+
     if tokens[0] == "delete":
         if len(tokens) < 2:
             console.print("  [err]Usage: /cron delete <id>[/]")
@@ -758,24 +860,29 @@ def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
         return
 
     if head == "resume":
-        from argus.autopilot import unfinished_pilots, completed_phases_for, Pilot, DEFAULT_PHASES
+        from argus.autopilot import (
+            unfinished_pilots, completed_phases_for, crashed_phases_for,
+            Pilot, DEFAULT_PHASES,
+        )
         candidates = unfinished_pilots(max_age_h=24)
-        if not candidates:
+        # Also consider targets with crashed phases even when the newest event
+        # is not a phase-start — e.g. phase-start followed by a REPL exit.
+        if len(tokens) > 1:
+            handle = tokens[1]
+        elif candidates:
+            handle = candidates[0]["target"]
+        else:
             console.print("  [muted]No unfinished pilots in the last 24h.[/]")
-            return
-        handle = tokens[1] if len(tokens) > 1 else candidates[0]["target"]
-        match = next((c for c in candidates if c["target"] == handle.lower()), None)
-        if not match:
-            console.print(f"  [err]No unfinished pilot for {handle!r}[/]")
-            console.print("  [muted]Recent unfinished: " +
-                          ", ".join(c["target"] for c in candidates[:5]) + "[/]")
             return
         existing = getattr(agent, "pilot", None)
         if existing and existing.is_running():
             console.print("  [err]Pilot already running — /auto stop first.[/]")
             return
         done = completed_phases_for(handle)
-        remaining = tuple(p for p in DEFAULT_PHASES if p not in done)
+        crashed = crashed_phases_for(handle)
+        # Build phase order: skip done, replay crashed + any untouched phases.
+        remaining = tuple(p for p in DEFAULT_PHASES
+                          if p not in done or p in crashed)
         if not remaining:
             console.print(f"  [muted]All default phases already completed for {handle!r}; nothing to resume.[/]")
             return
@@ -783,10 +890,40 @@ def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
             console.print(f"  [muted][auto][/] {msg}")
         pilot = Pilot(handle, phases=remaining, on_event=_event)
         agent.pilot = pilot
+        crashed_note = f" · crashed replay: {', '.join(crashed)}" if crashed else ""
         console.print(f"  [ok]Resuming[/] [accent]{handle}[/] "
-                      f"[muted]— skipping completed phases: {', '.join(sorted(done)) or 'none'} · "
-                      f"running: {', '.join(remaining)}[/]")
+                      f"[muted]— skipping completed: {', '.join(sorted(done)) or 'none'} · "
+                      f"running: {', '.join(remaining)}{crashed_note}[/]")
         pilot.start()
+        return
+
+    if head == "config":
+        from argus.autopilot import load_target_config, DEFAULT_PHASES, PHASE_TIMEOUTS
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /auto config <handle>[/]")
+            return
+        handle = tokens[1].lower()
+        p = Path.home() / ".argus" / "targets" / f"{handle}.toml"
+        cfg = load_target_config(handle)
+        if not cfg:
+            console.print(f"  [muted]No override file at {p}[/]")
+            console.print(f"  [muted]Template:[/]")
+            console.print("    phases = [\"recon\", \"code-audit\", \"chain-build\"]")
+            console.print("    budget_s = 3600")
+            console.print("    max_findings = 10")
+            console.print("    [runtime_overrides]")
+            console.print("    code-audit = \"claude\"")
+            console.print("    recon = \"lmstudio\"")
+            return
+        t = Table(box=None, padding=(0, 2))
+        t.add_column("key", style="muted"); t.add_column("value", style="accent")
+        t.add_row("file", str(p))
+        t.add_row("phases", ", ".join(cfg.get("phases") or DEFAULT_PHASES))
+        t.add_row("budget_s", str(cfg.get("budget_s", "(default 1800)")))
+        t.add_row("max_findings", str(cfg.get("max_findings", "(default 5)")))
+        for phase, runtime in (cfg.get("runtime_overrides") or {}).items():
+            t.add_row(f"runtime[{phase}]", runtime)
+        console.print(Padding(t, (0, 0, 0, 2)))
         return
 
     # Start.

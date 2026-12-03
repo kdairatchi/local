@@ -17,6 +17,7 @@ rather than guess.
 
 from __future__ import annotations
 
+import calendar
 import json
 import time
 from dataclasses import dataclass, field
@@ -62,7 +63,7 @@ class OverrideStat:
 
 def _parse_ts(iso: str) -> float | None:
     try:
-        return time.mktime(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+        return calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
     except (ValueError, TypeError):
         return None
 

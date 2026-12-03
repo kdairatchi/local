@@ -22,6 +22,7 @@ pilot re-reads the journal on every scan.
 
 from __future__ import annotations
 
+import calendar
 import json
 import shutil
 import time
@@ -52,7 +53,7 @@ class GCResult:
 
 def _parse_ts(iso: str) -> float | None:
     try:
-        return time.mktime(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+        return calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
     except (ValueError, TypeError):
         return None
 

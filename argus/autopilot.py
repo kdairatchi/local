@@ -20,6 +20,7 @@ Design rules:
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import shlex
@@ -122,7 +123,7 @@ def dead_end_classes(target: str) -> set[str]:
         ts = e.get("ts", "")
         try:
             # ISO "YYYY-MM-DDTHH:MM:SSZ"
-            t = time.mktime(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
+            t = calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))
         except (ValueError, TypeError):
             continue
         if t < cutoff:
@@ -192,12 +193,31 @@ class Pilot:
         # Stack tokens populated at start() time from the fingerprint tool; the
         # pilot thread reads them in _run_phase to pick per-phase runtime.
         self.stack_tokens: set[str] = set()
+        # Per-target forced runtime (from ~/.argus/targets/<handle>.toml).
+        # Populated in start(); applied in _run_phase ahead of stack routing.
+        self._forced_runtime: dict[str, str] = {}
 
     # ---- control ---------------------------------------------------------
 
     def start(self) -> None:
         if self._thread and self._thread.is_alive():
             raise RuntimeError("pilot already running")
+        # Per-target override file (~/.argus/targets/<handle>.toml) wins over
+        # constructor arguments. Checked at start() so editing the file
+        # between /auto calls takes effect on the next run.
+        cfg = load_target_config(self.state.target)
+        if cfg.get("phases"):
+            self.state.phases = cfg["phases"]
+        if cfg.get("budget_s") is not None:
+            self.state.budget_s = int(cfg["budget_s"])
+        if cfg.get("max_findings") is not None:
+            self.state.max_findings = int(cfg["max_findings"])
+        if cfg.get("runtime_overrides"):
+            # Agent reads this inside _run_phase alongside stack-routing
+            # overrides. Target file wins over stack routing.
+            self._forced_runtime = dict(cfg["runtime_overrides"])
+        else:
+            self._forced_runtime = {}
         self._thread = threading.Thread(target=self._run, daemon=True, name=f"pilot-{self.state.target}")
         self._thread.start()
 
@@ -262,9 +282,15 @@ class Pilot:
         timeout = PHASE_TIMEOUTS.get(phase, 1200)
         before = self._finding_count()
         cmd = argv + ["brain", "hunt", self.state.target, "--phase", phase]
-        # Stack-aware runtime override.
-        from argus.stack_routing import resolve_phase_runtime
-        runtime, matched = resolve_phase_runtime(phase, self.stack_tokens)
+        # Runtime override resolution — per-target file wins over stack routing.
+        runtime: str | None = None
+        matched: str | None = None
+        if self._forced_runtime.get(phase):
+            runtime = self._forced_runtime[phase]
+            matched = f"target-config:{self.state.target}"
+        else:
+            from argus.stack_routing import resolve_phase_runtime
+            runtime, matched = resolve_phase_runtime(phase, self.stack_tokens)
         if runtime:
             cmd += ["--runtime", runtime]
             _append_journal({
@@ -403,7 +429,7 @@ def unfinished_pilots(max_age_h: float = 24.0) -> list[dict]:
     by_target_pilots: list[dict] = []
     for e in _load_journal_entries():
         action = str(e.get("action", ""))
-        ts = time.mktime(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
+        ts = calendar.timegm(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
             if e.get("ts") else 0.0
         if ts < cutoff:
             continue
@@ -452,7 +478,7 @@ def unfinished_campaign_handles(max_age_h: float = 48.0) -> dict | None:
     starts: list[tuple[float, dict]] = []
     ends: list[tuple[float, dict]] = []
     for e in entries:
-        ts = time.mktime(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
+        ts = calendar.timegm(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
             if e.get("ts") else 0.0
         if ts < cutoff:
             continue
@@ -496,6 +522,78 @@ def unfinished_campaign_handles(max_age_h: float = 48.0) -> dict | None:
     }
 
 
+def crashed_phases_for(target: str, since_s: float = 24 * 3600) -> list[str]:
+    """Return phases whose phase-start entry has no matching phase-end AND
+    whose age exceeds PHASE_TIMEOUTS[phase] + 60s buffer. These are
+    phases that crashed (OS kill, Ctrl-C mid-phase, host reboot) rather
+    than finishing cleanly or being user-stopped.
+
+    Order preserved from the journal (oldest first) so resume replays
+    phases in the same order the pilot originally scheduled them.
+    """
+    now = time.time()
+    cutoff = now - since_s
+    starts: list[tuple[float, str]] = []    # (ts, phase)
+    ends_by_phase: dict[str, float] = {}    # latest phase-end ts per phase
+    for e in _load_journal_entries():
+        if str(e.get("target", "")).lower() != target.lower():
+            continue
+        ts = calendar.timegm(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
+            if e.get("ts") else 0.0
+        if ts < cutoff:
+            continue
+        action = str(e.get("action", ""))
+        phase = str(e.get("technique", "auto:?")).split(":", 1)[-1]
+        if action == "phase-start":
+            starts.append((ts, phase))
+        elif action == "phase-end":
+            # Last successful OR failed end for this phase.
+            ends_by_phase[phase] = max(ends_by_phase.get(phase, 0.0), ts)
+    crashed: list[str] = []
+    for ts, phase in starts:
+        last_end = ends_by_phase.get(phase, 0.0)
+        if last_end > ts:
+            continue  # this start has a newer end → clean exit
+        timeout = PHASE_TIMEOUTS.get(phase, 1200)
+        if now - ts > timeout + 60:  # 60s buffer for shutdown latency
+            crashed.append(phase)
+    return crashed
+
+
+def load_target_config(target: str) -> dict:
+    """Read ~/.argus/targets/<handle>.toml and return per-pilot overrides.
+
+    Shape (all keys optional):
+      phases = ["recon", "code-audit", "chain-build"]
+      budget_s = 3600
+      max_findings = 10
+      [runtime_overrides]
+      code-audit = "claude"
+      recon      = "lmstudio"
+
+    Returns {} if the file does not exist or has a parse error.
+    """
+    import tomllib
+    p = Path.home() / ".argus" / "targets" / f"{target.lower()}.toml"
+    if not p.exists():
+        return {}
+    try:
+        data = tomllib.loads(p.read_text())
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    out: dict = {}
+    if isinstance(data.get("phases"), list):
+        out["phases"] = tuple(str(x) for x in data["phases"])
+    if isinstance(data.get("budget_s"), int):
+        out["budget_s"] = int(data["budget_s"])
+    if isinstance(data.get("max_findings"), int):
+        out["max_findings"] = int(data["max_findings"])
+    if isinstance(data.get("runtime_overrides"), dict):
+        out["runtime_overrides"] = {str(k): str(v)
+                                     for k, v in data["runtime_overrides"].items()}
+    return out
+
+
 def completed_phases_for(target: str, since_s: float = 24 * 3600) -> set[str]:
     """Phases with a successful phase-end for this target in the last `since_s`
     seconds. The resume path skips these on the next run."""
@@ -506,7 +604,7 @@ def completed_phases_for(target: str, since_s: float = 24 * 3600) -> set[str]:
             continue
         if e.get("action") != "phase-end" or e.get("result") != "ok":
             continue
-        ts = time.mktime(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
+        ts = calendar.timegm(time.strptime(str(e.get("ts", "")), "%Y-%m-%dT%H:%M:%SZ")) \
             if e.get("ts") else 0.0
         if ts < cutoff:
             continue

@@ -18,6 +18,7 @@ shipped new features worth re-probing).
 
 from __future__ import annotations
 
+import calendar
 import json
 import os
 import shlex
@@ -90,7 +91,7 @@ def _bbcli_argv() -> list[str] | None:
 
 def _parse_ts(iso: str) -> float | None:
     try:
-        return time.mktime(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+        return calendar.timegm(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
     except (ValueError, TypeError):
         return None
 

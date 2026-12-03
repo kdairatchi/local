@@ -60,7 +60,7 @@ def tool(name: str, description: str, properties: dict, required: list[str] | No
 
 def all_tools() -> dict[str, Tool]:
     # Import modules for their registration side effects.
-    from argus.tools import bbcli, engagement_tools, fs, meta, search, shell  # noqa: F401
+    from argus.tools import bbcli, engagement_tools, fs, last_bbcli, meta, rscan, search, shell  # noqa: F401
     return dict(_REGISTRY)
 
 

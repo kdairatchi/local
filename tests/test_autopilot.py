@@ -337,3 +337,95 @@ def test_journal_check_clean_on_good_file(journal):
     res = journal_gc.check()
     assert res.clean
     assert res.scanned == 3
+
+
+# ---------------------------------------------------------------------------
+# cross_mode ring buffer
+# ---------------------------------------------------------------------------
+
+def test_cross_mode_records_and_formats(monkeypatch):
+    from argus import cross_mode
+    cross_mode.clear()
+    cross_mode.record(["brain", "hunt", "mapbox"],
+                       "finding: medium ssti\n", 0)
+    cross_mode.record(["dedup", "mapbox"], "no duplicates\n", 0)
+    block = cross_mode.format_for_ai(5)
+    assert "brain hunt mapbox" in block
+    assert "dedup mapbox" in block
+    assert "## Recent bbcli-mode commands" in block
+
+
+def test_cross_mode_ring_evicts_at_cap():
+    from argus import cross_mode
+    cross_mode.clear()
+    for i in range(cross_mode.MAX_ENTRIES + 5):
+        cross_mode.record([f"cmd{i}"], f"output {i}", 0)
+    entries = cross_mode.recent(100)
+    assert len(entries) == cross_mode.MAX_ENTRIES
+    assert entries[0].cmd == [f"cmd{5}"]
+    assert entries[-1].cmd == [f"cmd{cross_mode.MAX_ENTRIES + 4}"]
+
+
+def test_cross_mode_empty_returns_empty_string():
+    from argus import cross_mode
+    cross_mode.clear()
+    assert cross_mode.format_for_ai(5) == ""
+
+
+# ---------------------------------------------------------------------------
+# MCP server
+# ---------------------------------------------------------------------------
+
+def test_mcp_initialize_returns_server_info():
+    from argus.mcp_server import _handle, PROTOCOL_VERSION
+    res = _handle("initialize", {})
+    assert res["protocolVersion"] == PROTOCOL_VERSION
+    assert res["serverInfo"]["name"] == "argus-journal"
+    assert "tools" in res["capabilities"]
+
+
+def test_mcp_tools_list_shape():
+    from argus.mcp_server import _handle
+    res = _handle("tools/list", {})
+    names = {t["name"] for t in res["tools"]}
+    assert names == {"argus_digest", "argus_pick", "argus_retro",
+                     "argus_journal_check"}
+    for t in res["tools"]:
+        assert "description" in t and "inputSchema" in t
+
+
+def test_mcp_tools_call_journal_check(journal):
+    from argus.mcp_server import _handle
+    _write(journal, ts=_iso(), target="t", severity="high",
+           vuln_class="ssti", technique="brain:claude")
+    res = _handle("tools/call", {"name": "argus_journal_check",
+                                   "arguments": {}})
+    body = json.loads(res["content"][0]["text"])
+    assert body["clean"] is True
+    assert body["scanned"] == 1
+
+
+def test_mcp_unknown_tool_raises():
+    from argus.mcp_server import _handle
+    with pytest.raises(ValueError, match="unknown tool"):
+        _handle("tools/call", {"name": "does_not_exist", "arguments": {}})
+
+
+def test_mcp_unknown_method_raises():
+    from argus.mcp_server import _handle
+    with pytest.raises(ValueError, match="unknown method"):
+        _handle("resources/read", {})
+
+
+# ---------------------------------------------------------------------------
+# Tool registry wiring
+# ---------------------------------------------------------------------------
+
+def test_rscan_and_last_bbcli_tools_registered():
+    from argus.tools.registry import all_tools
+    tools = all_tools()
+    assert "rscan" in tools
+    assert "bbcli_last_output" in tools
+    # Schema sanity.
+    assert tools["rscan"].parameters["properties"]["args"]["type"] == "array"
+    assert tools["bbcli_last_output"].parameters["properties"]["n"]["type"] == "integer"

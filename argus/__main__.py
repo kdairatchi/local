@@ -1318,22 +1318,42 @@ def _show_settings(agent: Agent, console: Console) -> None:
 
 
 def _run_bbcli(arg: str, console: Console) -> None:
-    """Shell out to bbcli and stream output to the terminal. Used by /bb and
-    by bbcli-mode's non-slash dispatch."""
-    import shlex, subprocess
+    """Shell out to bbcli, stream output to the terminal, and tee a bounded
+    capture into the cross-mode ring buffer so /ai can see what just ran.
+    Used by /bb and by bbcli-mode's non-slash dispatch."""
+    import shlex, subprocess, sys
+    from argus import cross_mode
     argv = bbcli_argv()
     if argv is None:
         console.print("  [err]bbcli not found[/] [muted]— set BBCLI_BIN or install at ~/claude-bug-bounty/tools/bbcli.py[/]")
         return
-    full = argv + shlex.split(arg) if arg else argv + ["--help"]
+    tokens = shlex.split(arg) if arg else ["--help"]
+    full = argv + tokens
+    captured_parts: list[str] = []
+    captured_size = 0
+    CAP = cross_mode.MAX_BYTES_PER_ENTRY  # same cap the ring enforces
+    exit_code = 1
     try:
-        # Stream directly to the parent's stdout/stderr so colors and long
-        # output work the same as bbcli in a normal shell.
-        subprocess.run(full, check=False)
+        # Stream line-by-line so the user keeps seeing live output; tee into
+        # the capture buffer until we hit the cap.
+        p = subprocess.Popen(full, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert p.stdout is not None
+        for line in p.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            if captured_size < CAP:
+                captured_parts.append(line)
+                captured_size += len(line)
+        p.wait()
+        exit_code = p.returncode
     except FileNotFoundError:
         console.print(f"  [err]Could not run bbcli: {full[0]} not executable[/]")
+        return
     except KeyboardInterrupt:
         console.print("  [muted]bbcli interrupted[/]")
+        exit_code = 130
+    cross_mode.record(tokens, "".join(captured_parts), exit_code)
 
 
 def _write_shared_finding(agent: Agent, severity: str, vuln_class: str,
@@ -1396,7 +1416,27 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _run_bbcli(arg, console)
     elif cmd == "ai":
         if not arg:
-            console.print("  [err]Usage: /ai <question>[/]")
+            console.print("  [err]Usage: /ai <question>  ·  /ai see-bbcli [N]  (inject recent bbcli output and ask)[/]")
+            return True
+        # /ai see-bbcli [N] <question> — prepend the recent bbcli ring to the question.
+        tokens = arg.split()
+        if tokens and tokens[0] == "see-bbcli":
+            from argus import cross_mode
+            n = 5
+            idx = 1
+            if len(tokens) > 1 and tokens[1].isdigit():
+                n = int(tokens[1]); idx = 2
+            question = " ".join(tokens[idx:]).strip()
+            block = cross_mode.format_for_ai(n)
+            if not block:
+                console.print("  [muted]No bbcli-mode output captured in this session yet.[/]")
+                return True
+            if not question:
+                # Just print what the ai would see.
+                console.print(Padding(block, (0, 0, 0, 2)))
+                return True
+            prompt = block + "\n\n" + question
+            run_turn(agent, prompt, ui, console)
         else:
             run_turn(agent, arg, ui, console)
     elif cmd == "finding":
@@ -1598,6 +1638,10 @@ def main() -> None:
     ap.add_argument("--journal-check", action="store_true",
                     help="scan the journal for malformed rows, schema-version mismatches, "
                          "and impossible timestamps. Exit 0 if clean, 1 if any issues.")
+    ap.add_argument("--mcp", action="store_true",
+                    help="run the minimal MCP stdio server (argus_digest / argus_pick / "
+                         "argus_retro / argus_journal_check). Listens on stdin, replies "
+                         "on stdout. Exits on EOF.")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")
@@ -1638,6 +1682,11 @@ def main() -> None:
             gc_args += " --dry-run"
         _journal_gc(gc_args, console)
         return
+
+    # Headless MCP server — stdio loop, no backend check needed.
+    if args.mcp:
+        from argus.mcp_server import serve as mcp_serve
+        sys.exit(mcp_serve())
 
     # Headless journal integrity check — exit code reflects clean/dirty.
     if args.journal_check:

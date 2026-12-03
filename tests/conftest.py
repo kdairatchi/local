@@ -39,6 +39,17 @@ class FakeClient:
         return len(text) // 4 + 1
 
 
+@pytest.fixture(autouse=True)
+def _isolate_digest_cache(tmp_path_factory, monkeypatch):
+    """Keep every test's digest cache private. compact_cached writes to
+    ~/.argus/cache by default, which would leak between tests and between
+    the test run and the user's real home. Pin it per-test."""
+    from argus import digest
+    cache_dir = tmp_path_factory.mktemp("argus-cache")
+    monkeypatch.setattr(digest, "CACHE_DIR", cache_dir)
+    monkeypatch.setattr(digest, "CACHE_PATH", cache_dir / "digest-compact.txt")
+
+
 @pytest.fixture
 def workdir(tmp_path, monkeypatch) -> Path:
     monkeypatch.chdir(tmp_path)
@@ -50,6 +61,10 @@ def make_agent(workdir):
     def make(responses, answers=None, **cfg_kw):
         cfg_kw.setdefault("shared_skill_dirs", [])
         cfg_kw.setdefault("kv_dir", str(workdir / "kv"))
+        # Digest injection reads the user's real ~/.claude-bug-bounty journal;
+        # off by default in tests so Agent-shape tests aren't noised by it.
+        # Tests that need it can pass digest_in_context=True explicitly.
+        cfg_kw.setdefault("digest_in_context", False)
         cfg = Config(home_dir=workdir / "home", **cfg_kw)
         answers = list(answers or [])
         perms = Permissions(cfg.auto_allow, lambda name, args: answers.pop(0) if answers else "n")

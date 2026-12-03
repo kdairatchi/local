@@ -1,0 +1,172 @@
+"""Journal garbage collection.
+
+The shared v2 journal at ~/.claude-bug-bounty/hunt_journal.jsonl grows
+monotonically — every probe, every retro, every phase-start/end, every
+override lands there. The picker + digest + retro all scan it end-to-end
+on every call, so after a few months of hunting the computation cost
+becomes noticeable and the "last 30 days" windows start pulling junk.
+
+GC rules (strict defaults; opt-in to relax):
+  - Drop entries older than `before_days` (default 90).
+  - **Never** drop a medium+ severity finding, no matter how old. Those
+    are historical wins that still matter for the picker's dead-class
+    computation on long-dormant targets.
+  - Keep at least the last N entries per target (default 20), so even a
+    very old target with sparse recent activity keeps some context.
+  - Dry-run shows exactly what would be dropped/kept.
+  - A `.bak` file beside the journal is always written before truncation.
+
+Nothing here touches the pilot's or the agent's in-memory state — the
+pilot re-reads the journal on every scan.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+
+SHARED_JOURNAL = Path("~/.claude-bug-bounty/hunt_journal.jsonl").expanduser()
+
+KEEP_SEVERITIES = {"medium", "high", "critical"}
+
+
+@dataclass
+class GCResult:
+    scanned: int
+    kept: int
+    dropped: int
+    reason_counts: dict[str, int]  # bucket → count dropped
+    backup_path: Path | None
+    dry_run: bool
+
+    def summary(self) -> str:
+        pcts = ", ".join(f"{k}:{v}" for k, v in self.reason_counts.items()) or "—"
+        tag = "[dry-run] " if self.dry_run else ""
+        return (f"{tag}scanned={self.scanned} kept={self.kept} dropped={self.dropped} "
+                f"({pcts})")
+
+
+def _parse_ts(iso: str) -> float | None:
+    try:
+        return time.mktime(time.strptime(iso, "%Y-%m-%dT%H:%M:%SZ"))
+    except (ValueError, TypeError):
+        return None
+
+
+def run(
+    *,
+    before_days: int = 90,
+    keep_per_target: int = 20,
+    dry_run: bool = False,
+    journal_path: Path | None = None,
+) -> GCResult:
+    """Scan and rewrite the journal. Returns what happened.
+
+    before_days: drop entries older than this (unless kept by rule below)
+    keep_per_target: always retain at least the last N entries per target,
+                     counted after medium+ wins are already preserved
+    """
+    jpath = journal_path or SHARED_JOURNAL
+    if not jpath.exists():
+        return GCResult(scanned=0, kept=0, dropped=0,
+                        reason_counts={}, backup_path=None, dry_run=dry_run)
+
+    cutoff = time.time() - before_days * 86400
+    scanned = 0
+    entries: list[tuple[float | None, dict, str]] = []  # (ts, entry, raw_line)
+    with jpath.open() as f:
+        for raw in f:
+            raw = raw.rstrip("\n")
+            if not raw.strip():
+                continue
+            scanned += 1
+            try:
+                e = json.loads(raw)
+            except json.JSONDecodeError:
+                # Keep malformed lines — we don't know enough to drop them,
+                # and JSONL readers downstream skip them silently.
+                entries.append((None, {}, raw))
+                continue
+            ts = _parse_ts(str(e.get("ts", "")))
+            entries.append((ts, e, raw))
+
+    # First pass: mark entries kept by hard rules (medium+ wins; malformed).
+    kept_idx: set[int] = set()
+    reason_counts: dict[str, int] = {}
+
+    def mark(i: int) -> None:
+        kept_idx.add(i)
+
+    for i, (ts, e, raw) in enumerate(entries):
+        if not e:  # malformed JSON
+            mark(i); continue
+        sev = str(e.get("severity", "")).lower()
+        vc = str(e.get("vuln_class", "")).strip()
+        if sev in KEEP_SEVERITIES and vc:
+            mark(i); continue
+        if ts is None:
+            mark(i); continue
+        if ts >= cutoff:
+            mark(i); continue
+
+    # Second pass: keep the last `keep_per_target` entries per target among
+    # those not already kept. Walk from newest to oldest.
+    by_target: dict[str, list[int]] = {}
+    for i, (ts, e, _raw) in enumerate(entries):
+        if not e:
+            continue
+        tgt = str(e.get("target", "")).lower() or "__global__"
+        by_target.setdefault(tgt, []).append(i)
+    for tgt, idxs in by_target.items():
+        # sorted by file order ~ time order; take tail per-target
+        tail = idxs[-keep_per_target:]
+        for i in tail:
+            mark(i)
+
+    # Compute what was dropped.
+    output_lines: list[str] = []
+    dropped = 0
+    for i, (ts, e, raw) in enumerate(entries):
+        if i in kept_idx:
+            output_lines.append(raw)
+        else:
+            dropped += 1
+            # Classify why it was dropped for the summary.
+            if ts is not None:
+                age_days = (time.time() - ts) / 86400
+                if age_days >= before_days:
+                    reason_counts["aged-out"] = reason_counts.get("aged-out", 0) + 1
+                else:
+                    reason_counts["other"] = reason_counts.get("other", 0) + 1
+            else:
+                reason_counts["other"] = reason_counts.get("other", 0) + 1
+
+    backup = None
+    if not dry_run and dropped > 0:
+        backup = jpath.with_suffix(jpath.suffix + f".bak.{int(time.time())}")
+        try:
+            shutil.copy2(jpath, backup)
+        except OSError as e:
+            # If backup fails, do NOT proceed with destructive truncation.
+            raise RuntimeError(f"backup to {backup} failed: {e}")
+        tmp = jpath.with_suffix(jpath.suffix + ".new")
+        try:
+            tmp.write_text("\n".join(output_lines) + ("\n" if output_lines else ""))
+            tmp.replace(jpath)
+        except OSError as e:
+            # Clean up partial write; original is still there.
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise RuntimeError(f"rewrite failed: {e}")
+
+    return GCResult(
+        scanned=scanned, kept=len(kept_idx), dropped=dropped,
+        reason_counts=reason_counts,
+        backup_path=backup, dry_run=dry_run,
+    )

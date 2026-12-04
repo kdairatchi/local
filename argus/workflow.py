@@ -50,7 +50,11 @@ STARTERS_DIR = Path(__file__).parent / "workflows_starter"
 def install_starters(target: Path | None = None) -> int:
     """Copy every .wf in STARTERS_DIR into `target` (default
     WORKFLOWS_DIR), skipping files that already exist. Returns the
-    number copied. Safe to run repeatedly — never overwrites edits."""
+    number copied. Safe to run repeatedly — never overwrites edits.
+
+    Also writes a one-page README.md that explains `$1` positional
+    expansion (first positional arg to /workflow) so an operator
+    doesn't have to reverse-engineer it from the templates."""
     target = target or WORKFLOWS_DIR
     target.mkdir(parents=True, exist_ok=True)
     copied = 0
@@ -65,6 +69,22 @@ def install_starters(target: Path | None = None) -> int:
             copied += 1
         except OSError:
             continue
+    # README (install once; leave it alone afterwards).
+    readme = target / "README.md"
+    if not readme.exists():
+        readme.write_text(
+            "# ~/.argus/workflows\n\n"
+            "Each `.wf` file is one step per line — bbcli / rscan / retro /\n"
+            "report — with shell-style expansion:\n\n"
+            "- `$1` …`$N` — positional args passed after the workflow path.\n"
+            "- `$DATE` — today in YYYY-MM-DD.\n"
+            "- `$EPOCH` — unix time.\n\n"
+            "Run one:\n\n"
+            "    /workflow ~/.argus/workflows/morning.wf mapbox.com\n\n"
+            "That expands `$1` to `mapbox.com` throughout the file. Stock\n"
+            "starters all take one handle as `$1`.\n"
+        )
+        copied += 1
     return copied
 
 

@@ -158,6 +158,27 @@ def _tool_lab_list(args: dict) -> dict:
                          "text": json.dumps(body, indent=2)}]}
 
 
+def _tool_evidence_delete(args: dict) -> dict:
+    """Tombstone an evidence bucket. Never a hard delete — files stay
+    on disk; the bucket is marked `_deleted.json` and hidden from
+    default listings. Pair MCP write-tool to argus_capture."""
+    from argus import evidence
+    handle = args.get("handle")
+    finding_id = args.get("finding_id")
+    reason = args.get("reason") or ""
+    if not handle or not finding_id:
+        raise ValueError("handle and finding_id are required")
+    tomb = evidence.mark_deleted(handle, finding_id, reason=reason)
+    body = {
+        "deleted": tomb is not None,
+        "tombstone": str(tomb) if tomb else None,
+        "handle": handle,
+        "finding_id": finding_id,
+    }
+    return {"content": [{"type": "text",
+                         "text": json.dumps(body, indent=2)}]}
+
+
 def _tool_capture(args: dict) -> dict:
     """Write path — create an evidence bucket + mirror to the journal.
 
@@ -349,6 +370,26 @@ TOOLS = {
                     "har_payload": {"type": "string"},
                 },
                 "required": ["handle", "title"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "argus_evidence_delete": {
+        "fn": _tool_evidence_delete,
+        "schema": {
+            "description": "Tombstone an evidence bucket. Never a hard "
+                           "delete — files stay on disk, bucket is "
+                           "marked _deleted.json and hidden from default "
+                           "listings. Pass handle + finding_id (both "
+                           "required) and optional reason.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handle": {"type": "string"},
+                    "finding_id": {"type": "string"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["handle", "finding_id"],
                 "additionalProperties": False,
             },
         },

@@ -154,7 +154,33 @@ def capture(finding: Finding, name: str, payload: bytes | str,
     return target
 
 
-def list_for_handle(handle: str, root: Path | None = None) -> list[dict]:
+def mark_deleted(handle: str, finding_id: str,
+                  reason: str = "", root: Path | None = None) -> Path | None:
+    """Tombstone a bucket — never a hard delete.
+
+    Writes `_deleted.json` into the bucket with ts + reason, so
+    list_for_handle can filter deleted buckets out of normal views
+    while keeping the files on disk for later review/audit.
+    Returns the tombstone path or None if the bucket doesn't exist.
+    """
+    root = root or EVIDENCE_ROOT
+    bucket = root / _slugify(handle) / finding_id
+    if not bucket.exists():
+        return None
+    tomb = bucket / "_deleted.json"
+    tomb.write_text(json.dumps({
+        "deleted_ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "reason": reason,
+    }, indent=2))
+    return tomb
+
+
+def is_deleted(bucket: Path) -> bool:
+    return (bucket / "_deleted.json").exists()
+
+
+def list_for_handle(handle: str, root: Path | None = None,
+                     include_deleted: bool = False) -> list[dict]:
     """Return every bucket's meta.json for a given handle, newest first."""
     root = root or EVIDENCE_ROOT
     hroot = root / _slugify(handle)
@@ -165,6 +191,8 @@ def list_for_handle(handle: str, root: Path | None = None) -> list[dict]:
         meta = bucket / "meta.json"
         if not meta.exists():
             continue
+        if not include_deleted and is_deleted(bucket):
+            continue
         try:
             payload = json.loads(meta.read_text())
         except json.JSONDecodeError:
@@ -172,6 +200,7 @@ def list_for_handle(handle: str, root: Path | None = None) -> list[dict]:
         payload["_bucket"] = str(bucket)
         payload["_files"] = sorted(p.name for p in bucket.iterdir()
                                      if p.name != "meta.json")
+        payload["_deleted"] = is_deleted(bucket)
         out.append(payload)
     out.sort(key=lambda p: p.get("ts", ""), reverse=True)
     return out

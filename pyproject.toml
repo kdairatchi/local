@@ -1,7 +1,7 @@
 [project]
-name = "argus"
-version = "0.1.0"
-description = "Argus — a local coding & pentest agent for llama.cpp (Inkling-2-Mini)"
+name = "sift"
+version = "0.2.0"
+description = "sift — a local coding & pentest agent (llama.cpp / LM Studio / exo). Tight bbcli integration, journal-aware."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -11,6 +11,11 @@ dependencies = [
 ]
 
 [project.scripts]
+# Primary name.
+sift = "argus.__main__:main"
+sift-journal = "argus.journal_cli:main"
+# Backward-compat aliases — the Python package stays `argus` internally so
+# imports and 25 commits of history don't need rewriting.
 argus = "argus.__main__:main"
 argus-journal = "argus.journal_cli:main"
 
@@ -23,9 +28,15 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["argus"]
-# Ship the bundled skills (SKILL.md + any helper files) inside the wheel so they
-# are discoverable on any machine, not just from the source checkout.
-artifacts = ["argus/skills/**", "argus/commands_starter/**"]
+# Ship the bundled skills (SKILL.md + helpers) + starter packs for commands,
+# hooks, and workflows inside the wheel so they're discoverable on any
+# machine, not just from the source checkout.
+artifacts = [
+    "argus/skills/**",
+    "argus/commands_starter/**",
+    "argus/hooks_starter/**",
+    "argus/workflows_starter/**",
+]
 
 [tool.hatch.build.targets.sdist]
 include = ["argus", "README.md", "install.sh", "scripts", "tests", "pyproject.toml"]

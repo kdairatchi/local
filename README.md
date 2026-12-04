@@ -1,479 +1,242 @@
+# sift 🜛
+
+**A local coding & pentest agent — journal-aware, bbcli-integrated, three backends, nine MCP tools.**
+
 ```
-  ▟█▙ ◉ ▟█▙   A R G U S  · the hundred-eyed watchman
-  ◉ █████ ◉   designed by Faiyaz Ahmad
-  ▜█▛ ◉ ▜█▛   youtube.com/c/BePracticalTech
+  ╱╲    S I F T  · hunt the surface that already paid
+ ╱  ╲   a local pentest agent — forked from Faiyaz Ahmad's Argus
+╱____╲  github.com/kdairatchi/local
 ```
 
-# Argus 👁
-
-**A fully local, private coding & pentest agent — designed around `Inkling-2-Mini` on llama.cpp.**
-
-Designed by **Faiyaz Ahmad** — [youtube.com/c/BePracticalTech](https://youtube.com/c/BePracticalTech)
-
-> 🧩 **Open source & early.** Argus is open for anyone to use, fork, and contribute to — issues
-> and pull requests are welcome. It's actively evolving, so expect rough edges and frequent
-> improvements. See [Contributing](#contributing).
-
-![Argus terminal UI — banner, colorized recon output, findings, and the context/effort status bar](docs/screenshot.png)
+> Forked from [Faiyaz Ahmad's Argus](https://youtube.com/c/BePracticalTech) — the hundred-eyed
+> watchman. **sift** takes that chassis and turns it into a bug-bounty hunter's daily driver:
+> tight bbcli integration, shared v2 journal, nine MCP tools, three LLM backends, a smart
+> engine router, and the full hunt loop from scope → recon → capture → retest → report wired
+> through one REPL. Everything still runs locally.
 
 ---
 
-Argus — the hundred-eyed watchman — is a terminal agent that runs **entirely on your
-machine**. No API keys, no cloud, no telemetry: your code, your targets, and every token of
-every conversation stay on the box. It's **designed to run on smaller machines with a small
-context window**, yet tuned to work with **high precision** — the whole harness exists to get a
-genuinely capable coding and security-testing agent out of a compact local model and a context
-budget most harnesses would consider too small.
+## What's new in sift vs Argus
 
-## Why Argus
-
-- **100% local, 100% private.** Everything runs against a local `llama-server`. Nothing
-  leaves your machine — ideal for proprietary code and for authorized pentest engagements where
-  sending target data to a third-party API is a non-starter.
-- **Runs on smaller machines.** Argus targets a compact, quantized model and a modest context
-  window, so it's meant to run on everyday hardware rather than requiring a big GPU rig. Use a
-  smaller or larger quant to fit whatever memory you have.
-- **Small context, high precision.** Because the context budget is deliberately small, Argus
-  spends it carefully — frozen prompt prefix, early compaction while the cache is warm, capped and
-  pageable tool output, and a durable out-of-context tracker — so answers stay accurate and
-  focused instead of drifting as context fills.
-- **Designed around Inkling-2-Mini, not bolted on.** Most agents assume a frontier model
-  behind a cloud API. Argus is built for the *opposite* case: a small quantized model where
-  prompt processing is the bottleneck. Every design choice — append-only history, a frozen
-  system prompt, KV-cache save/restore — exists to keep the prompt cache warm so the model
-  responds in seconds instead of minutes.
-- **One model, two jobs.** A **coding** profile for everyday software work and a **pentest**
-  profile for authorized security engagements, both from the same local model.
-
-## What we built
-
-- **A custom harness** around Inkling-2-Mini tuned to its measured timing: a cold ~32k-token
-  prompt takes minutes to read, but a turn that only appends new tokens takes seconds. Argus is
-  engineered so you almost always hit the fast path.
-- **Prompt-cache-first design.** History is append-only and the system prompt is frozen for a
-  session, so the cached prefix stays byte-identical. `reasoning_content` is replayed verbatim.
-- **Persistent sessions + KV cache.** Sessions survive restarts; the server's KV cache is saved
-  and restored so resuming is instant instead of re-reading history. Support is auto-detected
-  from the first save (a bad restore would wipe the cache, so Argus never probes).
-- **Tool calling, skills, and memory.** File read/edit/search, shell, a progressive-disclosure
-  skill system (only names + descriptions sit in the prompt; `load_skill` loads the body), and
-  cross-session memory.
-- **Web/browser access via skills — not hardcoded.** Argus reaches the web through installed
-  skills such as **ego-browser**: it loads the skill and writes its own browser-automation
-  scripts, so it behaves like a real agent driving a browser rather than a fixed scraper.
-- **Robustness for small models.** Anti-repetition sampling (DRY + repeat penalty) stops the
-  model looping on a payload, and truncated tool-calls are repaired so a cut-off call can't
-  wedge the session.
-- **A real TUI.** Casual voice, colorized output (URLs, IPs/ports, paths, result codes),
-  collapsible line-by-line thinking (Ctrl-O to expand), a live context gauge and prompt-read
-  progress bar.
-- **Pentest coverage tracking.** A per-session engagement store (`track` / `finding` /
-  `coverage`) that **survives context compaction**, a self-review gate that won't let the agent
-  quit after the first finding, and `/findings` / `/report` to export a severity-sorted report.
-- **Packaging.** `install.sh`, an `argus-serve` helper that launches the model with tuned
-  flags, and a proper Python package.
-
-## Architecture
-
-Everything in the diagram runs **on your machine** — the only process Argus talks to is a local
-`llama-server`. The agent loop drives the model through `LlamaClient` (streaming, prompt-cache
-aware), dispatches tool calls through a permission gate, reaches the web only through skills like
-ego-browser, and keeps its durable state (sessions, KV cache, engagement tracker, memory) under
-`~/.argus` so work survives restarts and context compaction.
-
-```mermaid
-flowchart TB
-    subgraph machine["🖥️  Your machine — 100% local · nothing leaves the box"]
-        direction TB
-
-        subgraph ui["Terminal UI · rich + prompt_toolkit"]
-            IN["⌨️ You<br/>prompts · /commands · Ctrl-O"]
-            OUT["🪶 Rendered output<br/>banner · colorized tools · collapsible thinking · findings · status bar"]
-        end
-
-        subgraph core["Argus agent core"]
-            LOOP["Agent loop<br/>(agent.py)"]
-            PROF["Profile<br/>coding · pentest"]
-            CONV["Conversation<br/>append-only history + compaction"]
-            PERM["Permissions<br/>y · a · n"]
-        end
-
-        subgraph tools["Tools"]
-            FS["fs<br/>read · edit · write · list · glob · grep"]
-            SH["bash"]
-            SK["load_skill"]
-            ENG["engagement<br/>track · finding · coverage"]
-            MEM["remember"]
-        end
-
-        subgraph skills["Skills · progressive disclosure"]
-            BUND["bundled<br/>commit · web-recon · access-control"]
-            EXT["external<br/>ego-browser"]
-        end
-
-        BROWSER["ego-browser<br/>browser automation"]
-        TARGET[("local files ·<br/>target web apps")]
-
-        subgraph model["Model backend"]
-            CLIENT["LlamaClient<br/>httpx SSE · cache_prompt · slot save/restore"]
-            SERVER["llama-server (llama.cpp)"]
-            GGUF{{"Inkling-2-Mini<br/>GGUF"}}
-        end
-
-        subgraph store["Persistent state · ~/.argus"]
-            SESS[("sessions")]
-            KV[("kv cache")]
-            ENGST[("engagement")]
-            MEMST[("memory")]
-        end
-    end
-
-    IN --> LOOP
-    LOOP --> OUT
-    LOOP --> PROF
-    LOOP --> CONV
-    LOOP -->|tool calls| PERM
-    PERM --> tools
-    LOOP <-->|streamed reply| CLIENT
-    CLIENT <--> SERVER
-    SERVER <--> GGUF
-
-    SK --> skills
-    SH -->|runs| BROWSER
-    EXT -.drives.-> BROWSER
-    BROWSER --> TARGET
-    FS --> TARGET
-
-    CONV -.save/restore.-> SESS
-    CLIENT -.save/restore.-> KV
-    ENG --> ENGST
-    MEM --> MEMST
-    ENGST -.re-injected on compaction.-> CONV
-
-    classDef core fill:#ede9fe,stroke:#c084fc,color:#1e1b2e;
-    classDef tool fill:#cffafe,stroke:#22d3ee,color:#06323a;
-    classDef data fill:#ccfbf1,stroke:#5eead4,color:#10322e;
-    classDef ext fill:#fef3c7,stroke:#fcd34d,color:#3a2e05;
-    classDef mdl fill:#c084fc,stroke:#7c5aa6,color:#1b1030;
-
-    class LOOP,PROF,CONV,PERM core;
-    class FS,SH,SK,ENG,MEM tool;
-    class SESS,KV,ENGST,MEMST,TARGET data;
-    class BUND,EXT,BROWSER ext;
-    class CLIENT,SERVER,GGUF mdl;
-```
-
-## The model
-
-| | |
+| Argus (upstream) | sift (this fork) |
 |---|---|
-| **Model** | `Inkling-2-Mini` (GGUF, e.g. `Inkling-2-Mini-UD-IQ3_XXS.gguf`) |
-| **Runtime** | [llama.cpp](https://github.com/ggml-org/llama.cpp) `llama-server` (OpenAI-compatible API) |
-| **Context** | served at 100k; Argus compacts at 32k and hard-stops at 48k |
-| **Quantization** | `IQ3_XXS` weights + `q8_0` KV cache (flash-attention enabled); pick a smaller or larger quant to match your memory |
+| llama.cpp only | **llama · lmstudio · exo** (auto-detect, auto-swap URL) |
+| Coding agent | **Coding + pentest** (switchable profile, workflow-aware) |
+| No workspace integration | **bbcli-mode** · shared v2 journal · scope snapshots · pilot campaigns |
+| Pure REPL | REPL **plus** 9 MCP stdio tools (Claude Code / Desktop can drive it) |
+| No evidence surface | **Evidence buckets** + HAR replay + journal mirror |
+| — | **Smart engine router** picks phase+runtime from retro state |
+| — | **/dashboard, /capture, /import, /target, /smart** |
+| — | **vulnx, searchsploit, searxng** callable by the model |
+| — | **Starter packs** (hooks, workflows, user slash commands) |
+| — | **AGENTS.md autoload** with `@file` refs |
 
-## Requirements
-
-**To run Argus itself:**
-
-- **Python ≥ 3.11** (the installer prefers 3.11–3.13; it'll use `uv`, else `pipx`, else a venv)
-- Python dependencies (installed automatically):
-  - `httpx` ≥ 0.27 — HTTP/SSE client for the model server
-  - `rich` ≥ 13.7 — the terminal UI
-  - `prompt_toolkit` ≥ 3.0 — input, key bindings, completion
-- Recommended installer tool: **[`uv`](https://docs.astral.sh/uv/)** (or `pipx`) — optional but
-  the smoothest path
-
-**To run the model (separate from Argus):**
-
-- **[llama.cpp](https://github.com/ggml-org/llama.cpp)** with `llama-server` on your `PATH`
-  (any platform it builds on; e.g. via your package manager)
-- The **`Inkling-2-Mini` GGUF model file** — not bundled; download it yourself from
-  **[`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF)** on
-  Hugging Face (see [Download the model](#download-the-model) below)
-- Enough memory to hold the model + KV cache. The default `IQ3_XXS` quant is sized for smaller
-  machines; if memory is tight, lower the context (`ARGUS_CTX`) and/or pick a smaller quant —
-  bigger quants are there too if you have room.
-- A GPU is recommended for speed (`-ngl 99` offloads the layers), but CPU-only also works
-  (slower).
-
-**For web/browser testing (pentest & web recon):**
-
-- **[ego-browser](https://lite.ego.app/)** (the *ego lite* browser) installed on the machine, so
-  the `ego-browser` command is on your `PATH`. Argus discovers the bundled **ego-browser skill**
-  and drives the browser for SPA/JS recon, auth flows, and browser-driven web testing. Without it,
-  web work falls back to `curl` and misses browser-only surface. See
-  [Install ego-browser](#install-ego-browser) below.
-
-**Platform:** cross-platform — it should run anywhere llama.cpp and Python ≥ 3.11 do.
+**179 tests pass.** 25 commits of additions on top of the upstream baseline.
 
 ## Install
 
-From a checkout of this repo:
-
-```sh
-./install.sh
+```bash
+git clone https://github.com/kdairatchi/local ~/local
+cd ~/local
+uv tool install . --force
 ```
 
-This installs the `argus` command (via `uv tool`, else `pipx`, else a venv), links an
-`argus-serve` helper, and creates `~/.argus` with a default `config.toml`. Re-run it to upgrade.
-It does **not** install llama.cpp. By default it doesn't download the model either, but you can
-opt in:
+That installs **four binaries** to `~/.local/bin`:
+- `sift` — main REPL + CLI
+- `sift-journal` — read-only journal mining (digest, pick, retro, check, gc, mcp, capture)
+- `argus`, `argus-journal` — back-compat aliases (same code)
 
-```sh
-./install.sh --with-model      # also download the model GGUF (several GB)
+Now `sift` is callable from anywhere — from `~/reaStudio`, from `~/claude-bug-bounty`, from a
+systemd unit, from CI.
+
+```bash
+cd ~/reaStudio      # or any other directory
+sift                # launches the REPL
+sift --help
+sift --mcp          # stdio MCP server for Claude Code
 ```
 
-This fetches the default quant to `~/models` (via `hf`/`huggingface-cli` if present, else `curl`,
-and skips it if already there). Pick another quant with `--with-model=Inkling-2-Mini-UD-IQ4_XS`,
-or set `ARGUS_MODEL_DIR` / `ARGUS_MODEL_REPO` / `ARGUS_MODEL_QUANT`. See
-[Download the model](#download-the-model) for the manual route.
+## Backends
 
-Other ways:
+Pick one. `sift` auto-detects the reachable one and swaps the server URL to match.
 
-```sh
-uv tool install .                                            # from a checkout
-uv build && pipx install dist/argus-0.1.0-py3-none-any.whl   # from a built wheel
+| Backend | Default URL | Install |
+|---|---|---|
+| llama.cpp | `http://localhost:8010` | [github.com/ggerganov/llama.cpp](https://github.com/ggerganov/llama.cpp) |
+| LM Studio | `http://localhost:1234` | [lmstudio.ai](https://lmstudio.ai) (OpenAI-compat endpoint) |
+| exo | `http://localhost:52415` | `pip install exo` then `exo run` |
+
+```bash
+ARGUS_BACKEND=lmstudio sift        # or
+ARGUS_BACKEND=exo sift
 ```
 
-To move Argus to another machine, copy the repo (or the built `dist/*.whl`) and run
-`./install.sh` there. The bundled skills (`commit`, `web-recon`, `access-control-testing`) ship inside the package, so they
-work from any directory.
+Run `/doctor` inside the REPL to see which backends are reachable right now.
 
-### Download the model
+## The hunt loop
 
-The installer can fetch it for you with `./install.sh --with-model` (above). To do it manually,
-grab the GGUF from Unsloth's
-[`unsloth/Inkling-2-Mini-GGUF`](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) repo on
-Hugging Face. The default quant is **`Inkling-2-Mini-UD-IQ3_XXS.gguf`** (compact — sized for
-smaller machines, at 100k context) —
-[**file page**](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/blob/main/Inkling-2-Mini-UD-IQ3_XXS.gguf);
-the repo also has smaller (`UD-IQ2_XXS`, `UD-IQ1_*`) and larger (`UD-Q4_K_M`, …) quants if you
-have less or more memory.
+Three paths are supported. Mix and match.
 
-With the Hugging Face CLI (`pip install -U huggingface_hub`):
+### 1. Scaffold a new target → capture → report
 
-```sh
-hf download unsloth/Inkling-2-Mini-GGUF Inkling-2-Mini-UD-IQ3_XXS.gguf --local-dir ~/models
-# older huggingface_hub: huggingface-cli download unsloth/Inkling-2-Mini-GGUF \
-#   Inkling-2-Mini-UD-IQ3_XXS.gguf --local-dir ~/models
+```
+sift
+> /target add mapbox.com --program mapbox --platform hackerone
+> /scope snapshot mapbox.com         # lock a baseline for diff later
+> /smart mapbox.com                  # router picks phase + runtime
+> /smart mapbox.com --run            # dispatch the picked bbcli brain hunt
+> # … hunt, find something …
+> /capture mapbox.com --title "SSTI via /render" --sev H --vc ssti --har request.har
+> /auto report mapbox.com            # markdown dossier, picks up the bucket
 ```
 
-Or with plain `curl` (no extra tools):
+### 2. Drop a HAR straight in
 
-```sh
-mkdir -p ~/models && curl -L \
-  https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ3_XXS.gguf \
-  -o ~/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+```
+> /import ~/caido-exports/mapbox-render.har
+  Imported f3a2c1 (medium · —)
+  Handle: mapbox.com  Title: POST /render
+  Bucket: ~/.argus/evidence/mapbox.com/f3a2c1
+  Entries in HAR: 1 (/retest mapbox.com f3a2c1 to replay)
+> /retest mapbox.com f3a2c1          # replays every HAR entry, verdicts: fixed/still-live/changed
 ```
 
-### Install ego-browser
+### 3. Dashboard-driven triage
 
-Web/browser testing goes through **ego-browser** (the *ego lite* browser). Install it so the
-`ego-browser` command is available on your `PATH`:
+```
+> /dashboard
+  ────────── sift dashboard ──────────
+  handles=14  wins=7  attempts=203  evidence=18  last_activity=3h ago
 
-1. Download and install **ego lite** from **<https://lite.ego.app/>**.
-2. Open the app and complete first-run onboarding (this registers the `ego-browser` command,
-   usually under `~/.local/bin`).
-3. Confirm it's ready:
-
-   ```sh
-   command -v ego-browser        # should print a path
-   ego-browser skill             # prints the browser usage guide
-   ```
-
-Argus ships the **ego-browser skill** inside the package, so once the `ego-browser` command
-exists, Argus loads the skill and writes its own browser-automation scripts on demand — nothing is
-hardcoded. If `ego-browser` isn't installed, Argus still runs; it just can't do browser-driven web
-testing and falls back to `curl`.
-
-### Start the model server
-
-```sh
-argus-serve ~/models/Inkling-2-Mini-UD-IQ3_XXS.gguf
+  handle            wins  att   sev-mix     evid  snaps  score  last  try-next
+  mapbox.com          3   48    H2 M1        4      2    8.3    3h    ssrf, idor
+  patchstack          2   67    H1 M1        5      1    7.1    6h    xss, cmd-inj
+  epicgames.com       1   12    M1           2      3    4.2    1d    auth-boundary
+  …
+  top techniques: brain:claude ×52 · rscan ×44 · bbcli-dedup ×19
 ```
 
-Equivalent to:
+## Slash commands — 99 and counting
 
-```sh
-llama-server -m <model.gguf> -c 100000 -np 1 -ngl 99 -fa on -ctk q8_0 -ctv q8_0 \
-  -b 2048 -ub 256 -n 8192 --jinja --port 8010 \
-  --slot-save-path ~/.argus/kv --ctx-checkpoints 4
+Grouped in `/help`. The highlights:
+
+**Hunt cycle**
+- `/target add|list|show` — scaffold `~/claude-bug-bounty/targets/<handle>/`
+- `/smart <handle> [--run]` — router picks phase + runtime from retro state
+- `/cvss <vector>` — pure-Python CVSS 3.1 Base
+- `/scope diff <handle>` — live vs. last snapshot
+- `/intel <target> [class]` — bbcli intel + SearXNG CVE follow-up
+- `/dedup <handle>` · `/chain <handle> <finding-id>` · `/replay <req-id>`
+- `/retest <handle> <finding-id>` — HAR replay against the live target
+- `/capture <handle> --title "…" [--sev H] [--vc ssti] [--har x.har] [--notes "…"]`
+- `/import <har-path>` — bucket from a single HAR
+
+**Dashboards & views**
+- `/dashboard` — one screen across every handle
+- `/search <q>` · `/search --cve <q>` · `/search --disclosed <handle>`
+
+**Workspace**
+- `/journal check` · `/retro <handle>` · `/campaign <handles…>`
+- `/auto report <handle>` · `/export` · `/share`
+- `/lab list` · `/lab run <name>` · `/lab stop <name>`
+- `/workflow install|list|<path>` — reproducible pipelines
+- `/hooks install` · `/commands install`
+
+**Reflection**
+- `/plan on|off` — stub tool calls; pilot flips to `--dry-run`
+- `/cost` — session meter with backend probe table
+- `/review` — adversarial self-review of the last assistant turn
+- `/doctor` — health sheet with starter-pack presence
+
+## MCP tools (9) — Claude Code / Desktop bridge
+
+```jsonc
+// ~/.config/Claude/claude_desktop_config.json
+{
+  "mcpServers": {
+    "sift": { "command": "sift", "args": ["--mcp"] }
+  }
+}
 ```
 
-`--slot-save-path` makes resuming instant; `--ctx-checkpoints 4` keeps each saved cache small.
-The helper honors `ARGUS_PORT`, `ARGUS_CTX`, `ARGUS_KV_DIR` and passes extra args through. Point
-Argus at a non-default host with `ARGUS_URL`.
+The server exposes:
 
-## Use
+| Tool | Access | Purpose |
+|---|---|---|
+| `argus_digest` | read | Compact hunt-landscape block |
+| `argus_pick` | read | Target picker's top N handles |
+| `argus_retro` | read | 30-day retro JSON for one handle |
+| `argus_journal_check` | read | Integrity scan |
+| `argus_evidence_list` | read | Buckets for one or all handles |
+| `argus_scope_diff` | read | Live scope vs. last snapshot |
+| `argus_lab_list` | read | Discovered labs |
+| `argus_workflow_list` | read | Installed `.wf` files |
+| **`argus_capture`** | **write** | Create bucket + mirror journal row |
 
-```sh
-cd ~/some-project
-argus                 # new session
-argus -c              # continue the latest session in this folder
-argus -r              # pick a session to resume
-argus -r 20261127-1   # resume by id (prefix is fine)
-argus -p "fix the failing test"   # one-shot; prints the session id to continue
-argus --yolo          # no permission prompts
-argus --effort high   # more thinking: smarter but slower
-argus --profile pentest   # security-testing role (see Profiles)
+Tool names stay `argus_*` for back-compat with existing Claude Code configs.
+
+## AI-callable tools (20)
+
+`sift`'s REPL agent can call these directly:
+
+```
+Workspace      bbcli · rscan · searxng · vulnx · searchsploit · bbcli_last_output
+Hunt cycle     cvss_calc
+Files          read_file · write_file · edit_file · list_dir · glob · grep
+Session        finding · coverage · track · load_skill · remember
+Shell          bash · read_output
 ```
 
-Keys: Enter sends, Esc+Enter or Ctrl-J adds a newline, Tab completes `/commands`, Ctrl-C
-interrupts a reply, Ctrl-O expands thinking, and Ctrl-D exits (the session is saved).
+Including **vulnx** (ProjectDiscovery vuln intel) and **searchsploit** (offline ExploitDB) —
+a CVE lookup can now be followed by a PoC check in two tool calls.
 
-| Command | |
-|---|---|
-| `/sessions [all]` | saved sessions for this folder (or all folders) |
-| `/resume <n\|id>` | switch to a saved session |
-| `/new` | start a fresh session (the current one stays saved) |
-| `/rename <title>` · `/delete <n\|id>` | manage sessions |
-| `/profile [name]` | show or switch role preset (starts a new session) |
-| `/effort <level>` | reasoning effort: none … max |
-| `/context` · `/compact` | context usage · summarize now |
-| `/skills` · `/memory` | list skills and memories |
-| `/findings` · `/report [path]` | pentest: show the live checklist / write a report |
-| `/reasoning` | show the model's full thinking instead of "✻ thought for 3s" |
+## bbcli integration
 
-The bottom bar shows the session, a context gauge and the effort level. While the server reads a
-long prompt you get a progress bar with speed and time left.
+If `bbcli` is on PATH, `sift` finds it automatically. The bbcli workspace keeps per-target
+dirs at `~/claude-bug-bounty/targets/<handle>/`; `/target add` scaffolds them. The shared v2
+journal at `~/.claude-bug-bounty/hunt_journal.jsonl` is written by:
 
-## Tech stack
+- `/capture`, `/evidence` → `action: finding, source: argus-evidence`
+- `/auto` pilot phases → `action: phase, technique: <phase>`
+- `/workflow` steps → `action: workflow, technique: workflow:<kind>`
+- `bbcli brain hunt` itself (not via sift)
 
-- **Model runtime:** llama.cpp `llama-server`, OpenAI-compatible API, streaming SSE, prompt
-  caching + KV-cache slot save/restore.
-- **Language:** Python ≥ 3.11.
-- **Libraries:** `httpx` (HTTP/SSE), `rich` (TUI, markdown, syntax, live), `prompt_toolkit`
-  (input, key bindings, completion).
-- **Packaging:** `hatchling` + `uv`; installable via `uv tool` / `pipx` / venv.
-- **Tests:** `pytest`.
+## AGENTS.md
 
-## How it works
+Drop one at your project root, `~/.argus/AGENTS.md`, or anywhere upward in the cwd walk. `@`
+references inside are inlined relative to the file's own directory.
 
-- **Append-only history.** System prompt and tool list are fixed for a session; messages are
-  never rewritten; `reasoning_content` is sent back exactly as received.
-- **Sessions** are saved to `~/.argus/sessions/<id>.json` after every step; a resumed session
-  keeps its original system prompt so the prefix stays byte-identical.
-- **KV cache:** the server slot is saved to `~/.argus/kv/argus-<id>.bin` and restored on resume.
-  Support is detected from the first save, never by probing. Keeps the 3 newest caches.
-- **Budget:** compacts at 32k tokens (summarizing while still cached), stops at 48k; tool output
-  is capped at 8k tokens and paged via `read_output`.
-- **Loop & truncation safety.** Anti-repetition sampling breaks verbatim loops; a tool call cut
-  off at the token limit is rewritten to valid JSON (so the server can't 500 re-parsing it) and
-  the model is told to retry smaller. Three failures in a row end the turn.
-- **Skills:** `skills/<name>/SKILL.md`, `.argus/skills/`, `~/.argus/skills/`, plus shared
-  `~/.agents/skills` and `~/.claude/skills`. Only names/descriptions go in the prompt;
-  `load_skill` loads the full body.
-- **Web/browser:** through installed skills such as ego-browser — the model loads the skill and
-  writes its own browser scripts; nothing is hardcoded.
-- **Memory:** `remember` writes to `~/.argus/memory/`, picked up from the next session.
-- **Permissions:** read-only tools run freely; write/edit/bash/remember ask y / a / n with a real
-  diff. Bash commands that edit files are routed back through `edit_file`.
+```markdown
+# AGENTS.md
 
-## Profiles
-
-A profile sets the agent's role in the frozen system prompt (`argus/profiles.py`). Pick one with
-`--profile`, `/profile <name>`, or `profile` in config.
-
-- **coding** (default) — software engineering: read, edit, debug, run.
-- **pentest** — a penetration-testing assistant for an **authorized** engagement. It assumes the
-  operator holds signed authorization and a defined scope and is responsible for staying in it, so
-  it carries out in-scope work (recon, enumeration, web testing, exploitation, PoCs) directly
-  instead of over-refusing. It still avoids destructive actions (data loss, DoS) unless you
-  explicitly ask, and flags steps that would reach outside scope. Defaults to **medium** reasoning
-  effort and works as a loop — map the surface, track every item, test each, record findings —
-  rather than one shot. *You are responsible for having authorization for anything you point it at.*
-
-### Pentest coverage tracking & findings
-
-The main reason detection used to be inconsistent — losing the endpoint inventory when context
-compacts — is fixed with a durable per-session tracker the model drives through tools:
-
-- `track(item, status, note)` — build/update the coverage checklist (`todo` / `tested` / `gated`
-  / `vuln` / `na`).
-- `finding(title, severity, evidence, repro, recommendation)` — record a confirmed vuln.
-- `coverage()` — review what's left before concluding.
-
-These persist to `~/.argus/engagement/<session>.json`, so they **survive compaction** and
-accumulate across resumes. A **self-review gate** won't let the model conclude while tracked items
-are still `todo`, which stops it quitting after the first finding. Export anytime with `/report`.
-
-Put the engagement's specifics (targets, scope/CIDR, rules of engagement) in `system_prompt_append`
-in your config — they're added under an **Operator instructions** heading.
-
-### Security skills — what exists today (and what's next)
-
-This is **early**. Right now the security focus is **broken access control (BAC)**, and
-specifically **admin vs low-privilege** testing — the highest-impact, easiest-to-get-wrong class:
-
-- The bundled **`access-control-testing`** skill that logs in per role, diffs the nav and
-  reachable routes between an **admin** and a **low-priv** user, force-browses admin-only endpoints
-  with a low-priv token, probes reads and writes against an expected-status matrix, checks
-  client-supplied privileged fields (`role`, `isAdmin`, …), and tries **token/session swapping**.
-- The bundled **`web-recon`** skill (browser-first recon with ego-browser) that feeds it the
-  endpoint inventory.
-
-This is deliberately narrow for now — it does BAC admin-vs-user well rather than everything
-shallowly. **We'll absolutely keep improving it**: more vuln classes (IDOR beyond admin/user,
-privilege escalation, auth flows, injection), deeper browser-driven flows, and more automated
-checks. Contributions here are especially welcome — see [Contributing](#contributing).
-
-## What we've tested so far
-
-- **Long-context handling:** validated the local server against 32k / 64k / 95k-token prompts to
-  measure cold-read vs. warm-cache timing, which the whole harness is designed around.
-- **Prompt-cache fast path:** confirmed resumes restore the KV cache and that append-only turns
-  hit the warm path (seconds, not minutes).
-- **Robustness:** reproduced and fixed the small-model repetition loop and the truncated-tool-call
-  500, and the "can't chat after interrupt" hang (KV writes moved off the interrupt path).
-- **Pentest coverage consistency:** verified live against a known-vulnerable lab app — Argus
-  populated the coverage checklist, found multiple issues (an IDOR and an unauthenticated admin
-  endpoint), the self-review gate pushed it past the first finding, and `/report` emitted a
-  severity-sorted report. Coverage is now stable run-to-run where it used to be hit-or-miss.
-- **Browser-driven recon:** confirmed it drives ego-browser (not just curl) for JS/SPA and
-  auth-flow targets via the bundled web-recon skill.
-- **Automated tests:** `uv run pytest` (agent, sessions, engagement, config, skills).
-
-> Note: Argus is a personal/research tool built around one specific model on one class of
-> hardware. Treat the pentest profile as a power tool — only point it at systems you're
-> authorized to test.
-
-## Config — `~/.argus/config.toml`
-
-```toml
-server_url = "http://localhost:8010"
-soft_limit = 32000
-hard_limit = 48000
-tool_output_max_tokens = 8000
-max_output_tokens = 4096    # backstop for runaway generation
-reasoning_effort = "low"
-profile = "coding"          # or "pentest"
-# Anti-repetition sampling:
-repeat_penalty = 1.1
-dry_multiplier = 0.8        # DRY sampler; 0 disables it
-kv_cache = true
-kv_dir = "~/.argus/kv"     # must match llama-server --slot-save-path
-kv_keep = 3
+Always consult @scope.md before testing endpoints.
+When unsure which class to try next, run /retro <handle>.
 ```
 
-## Contributing
+## Install from source
 
-Argus is **open source** and built in the open — anyone is welcome to use it, fork it, and
-contribute. It's an early, personal-turned-shared project, so there's plenty to improve.
+```bash
+# Dev install
+git clone https://github.com/kdairatchi/local ~/local
+cd ~/local
+uv sync
+uv run pytest tests/      # 179 pass
 
-- **Issues & ideas:** open a GitHub issue — bug reports, feature requests, and "this doc is wrong"
-  are all useful.
-- **Pull requests:** fork, branch, and open a PR. Keep changes focused and run the tests
-  (`uv run pytest`) before submitting.
-- **Where help is most wanted right now:**
-  - **Security skills** — expand beyond admin-vs-low-priv BAC: IDOR, privilege escalation, auth
-    flows, injection classes, deeper ego-browser flows (see
-    [Security skills](#security-skills--what-exists-today-and-whats-next)).
-  - More model/quant and hardware profiles across a range of machines.
-  - Docs, examples, and additional skills.
+# Global install (what you want 99% of the time)
+uv tool install . --force
+```
 
-Found a security issue in Argus itself? Please open an issue (or reach out) rather than filing a
-public exploit.
+## Attribution
+
+sift is a fork of **Argus** by Faiyaz Ahmad
+([youtube.com/c/BePracticalTech](https://youtube.com/c/BePracticalTech)). The upstream project
+built the harness (local llama.cpp, context budget, tool registry, REPL, kv-cache awareness).
+This fork adds the bug-bounty workflow surface. The Python package name stays `argus`
+internally — importing continues to work without changes.
+
+## License
+
+Same as upstream Argus. See `LICENSE`.
 
 ## Tests
 

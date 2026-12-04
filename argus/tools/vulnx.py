@@ -48,6 +48,30 @@ def _resolve_bin() -> str:
     )
 
 
+def _check_auth(binary: str, timeout_s: float = 3.0) -> str | None:
+    """Return a user-facing hint if vulnx auth isn't set up, else None.
+
+    Checks the healthcheck subcommand — fast and doesn't make a real
+    query. A missing PDCP key is the #1 confusing failure for a new
+    vulnx user, so we surface it with a one-liner fix rather than
+    letting the model wade through stderr.
+    """
+    try:
+        p = subprocess.run([binary, "healthcheck"],
+                            capture_output=True, text=True,
+                            timeout=timeout_s, check=False)
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return None   # health check unreachable; let the real call fail naturally
+    blob = (p.stdout + p.stderr).lower()
+    if "pdcp_api_key" in blob and ("missing" in blob or "not set" in blob):
+        return ("vulnx needs a PDCP API key. Fix in one line: "
+                "`vulnx auth <key>` — get the key at cloud.projectdiscovery.io")
+    if "unauthenticated" in blob or "auth failed" in blob:
+        return ("vulnx auth failed — your PDCP key is invalid or expired. "
+                "Rerun `vulnx auth <key>`.")
+    return None
+
+
 @tool("vulnx",
       "ProjectDiscovery vuln intel. Faster than NVD scraping; returns "
       "structured JSON. Modes: "
@@ -72,6 +96,14 @@ def vulnx(ctx: ToolContext, mode: str, query: str,
     if mode not in KNOWN_MODES:
         raise ToolError(f"mode must be one of {KNOWN_MODES}, got {mode!r}")
     binary = _resolve_bin()
+    # Fast auth probe once at module scope per session so we don't
+    # pay for a health check on every call. First call finds the
+    # problem and surfaces a clean fix line; subsequent calls skip.
+    if not getattr(vulnx, "_auth_probed", False):
+        hint = _check_auth(binary)
+        vulnx._auth_probed = True
+        if hint:
+            raise ToolError(hint)
     import shlex as _shlex
     if mode == "filters":
         argv = [binary, "filters"]

@@ -64,6 +64,7 @@ COMMANDS = {
     "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
     "lab": "list, inspect, launch, or stop local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  ·  /lab stop <name>  (safe-entry allowlist)",
     "import": "drop a HAR from Caido/Burp/DevTools into an evidence bucket: /import <har-path> [--handle H] [--title \"…\"] [--sev H|M|L] [--vc <class>]",
+    "target": "scaffold / list / show bbcli targets: /target add <handle> [--program <name>] [--platform <plat>]  ·  /target list  ·  /target show <handle>",
     "plan": "plan mode — tool calls return stub results so the model drafts without executing: /plan [on|off]",
     "cost": "transparency meter: tokens, turns, tool calls, elapsed for this session",
     "review": "adversarial self-review of the last assistant turn: /review [additional-focus]",
@@ -909,6 +910,107 @@ def _handle_capture(agent: Agent, arg: str, console: Console) -> None:
         console.print(f"  [muted]Attached to campaign [accent]{campaign_id}[/][/]")
 
 
+def _handle_target(arg: str, console: Console) -> None:
+    """/target add <handle> [--program <name>] [--platform <plat>]
+    /target list
+    /target show <handle>
+
+    Scaffolds ~/claude-bug-bounty/targets/<handle>/ with stub SCOPE.md,
+    RULES.md, INTEL.md plus the standard subdirs (scope/ recon/ findings/
+    source-audit/ testplans/ _logs/). Idempotent — existing files are
+    left alone, so you can rerun safely.
+    """
+    import shlex
+    from argus import targets as targets_mod
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens or tokens[0] == "list":
+        rows = targets_mod.list_all()
+        if not rows:
+            console.print(f"  [muted]No targets at {targets_mod.TARGETS_ROOT}[/]")
+            console.print("  [muted]Run [accent]/target add <handle>[/] "
+                          "[muted]to scaffold one.[/]")
+            return
+        t = Table(box=None, padding=(0, 2))
+        t.add_column("handle", style="accent")
+        t.add_column("scope", style="muted")
+        t.add_column("rules", style="muted")
+        t.add_column("intel", style="muted")
+        t.add_column("recon", style="muted", justify="right")
+        t.add_column("findings", style="muted", justify="right")
+        for r in rows:
+            def mk(b): return "[ok]✓[/]" if b else "[err]·[/]"
+            t.add_row(r["handle"], mk(r["has_scope"]), mk(r["has_rules"]),
+                      mk(r["has_intel"]),
+                      str(r["recon_files"]) if r["recon_files"] else "·",
+                      str(r["finding_files"]) if r["finding_files"] else "·")
+        console.print(Padding(t, (0, 0, 0, 2)))
+        console.print(f"  [muted]Root:[/] {targets_mod.TARGETS_ROOT}")
+        return
+
+    if tokens[0] == "add":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /target add <handle> "
+                          "[--program <name>] [--platform <plat>][/]")
+            return
+        handle = tokens[1]
+        program = ""
+        platform = ""
+        i = 2
+        while i < len(tokens):
+            t = tokens[i]
+            if t == "--program" and i + 1 < len(tokens):
+                program = tokens[i + 1]; i += 2; continue
+            if t == "--platform" and i + 1 < len(tokens):
+                platform = tokens[i + 1]; i += 2; continue
+            console.print(f"  [err]Unknown /target arg: {t}[/]")
+            return
+        td = targets_mod.add(handle, program=program, platform=platform)
+        marker = "accent" if td.existed else "ok"
+        verb = "Updated" if td.existed else "Scaffolded"
+        console.print(f"  [{marker}]{verb}[/] [accent]{td.handle}[/] "
+                      f"[muted]→ {td.path}[/]")
+        if td.files_created:
+            console.print(f"  [muted]files created:[/] "
+                          + ", ".join(td.files_created))
+        if td.subdirs_created:
+            console.print(f"  [muted]subdirs created:[/] "
+                          + ", ".join(td.subdirs_created))
+        console.print(f"  [muted]Next: edit SCOPE.md and run "
+                      f"[accent]/scope snapshot {td.handle}[/] "
+                      "[muted]to lock a baseline.[/]")
+        return
+
+    if tokens[0] == "show":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /target show <handle>[/]")
+            return
+        data = targets_mod.show(tokens[1])
+        if not data:
+            console.print(f"  [err]No target at "
+                          f"{targets_mod.path_for(tokens[1])}[/]")
+            return
+        console.print(f"  [accent]{data['handle']}[/] [muted]— {data['path']}[/]")
+        for key, label in (("scope_md_head", "SCOPE.md head"),
+                            ("rules_md_head", "RULES.md head"),
+                            ("intel_md_head", "INTEL.md head")):
+            if data.get(key):
+                console.print(Padding(f"[muted]── {label} ──[/]", (1, 0, 0, 2)))
+                console.print(Padding(data[key], (0, 0, 0, 2)))
+        if "scope_json" in data:
+            console.print(Padding("[muted]── scope.json ──[/]", (1, 0, 0, 2)))
+            console.print(Padding(json.dumps(data["scope_json"], indent=2),
+                                   (0, 0, 0, 2)))
+        return
+
+    console.print(f"  [err]Unknown /target subcommand: {tokens[0]}[/]")
+    console.print("  [muted]Try: /target add <handle>  ·  /target list  "
+                  "·  /target show <handle>[/]")
+
+
 def _handle_import(agent: Agent, arg: str, console: Console) -> None:
     """/import <har-path> [--handle H] [--title "…"] [--sev H|M|L] [--vc <class>]
 
@@ -990,14 +1092,19 @@ def _handle_import(agent: Agent, arg: str, console: Console) -> None:
 
 
 def _handle_dashboard(arg: str, console: Console) -> None:
-    """/dashboard — one-screen view of every handle argus has touched.
+    """/dashboard               — one-screen view of every handle
+    /dashboard <handle>       — single-handle deep view
 
-    Shows wins, attempts, sev-mix, evidence bucket count, scope snapshot
-    count, picker score, and the top try-next techniques. Aggregates
-    across the shared v2 journal + evidence root + scope-diff snapshots.
+    Multi-handle: wins, attempts, sev-mix, evidence, snaps, score,
+    try-next. Single-handle: all of that, plus every finding in the
+    journal + every evidence bucket + scope snapshot history + retro
+    try-next / dead-classes list.
     """
     from rich.rule import Rule
     from argus.dashboard import collect, _fmt_age, _fmt_sev_mix
+    handle = (arg or "").strip()
+    if handle:
+        return _handle_dashboard_single(handle, console)
     try:
         data = collect()
     except Exception as e:
@@ -1054,6 +1161,95 @@ def _handle_dashboard(arg: str, console: Console) -> None:
         console.print(Padding(f"[muted]top techniques:[/] {parts}", (0, 0, 1, 2)))
 
 
+def _handle_dashboard_single(handle: str, console: Console) -> None:
+    """Deep view for one handle: journal timeline + evidence buckets +
+    scope snapshot history + retro try-next/dead-classes."""
+    from rich.rule import Rule
+    from argus import evidence
+    from argus.dashboard import _fmt_age, _fmt_sev_mix, _load_journal, _parse_ts
+    now = time.time()
+    # Journal rows for this handle only.
+    rows = [r for r in _load_journal() if r.get("target") == handle]
+    wins = sum(1 for r in rows if r.get("action") == "finding")
+    from collections import Counter
+    sev_mix = Counter(r.get("severity", "").lower()
+                      for r in rows if r.get("action") == "finding")
+    vuln_classes = Counter(r.get("vuln_class", "") for r in rows
+                           if r.get("action") == "finding" and r.get("vuln_class"))
+    buckets = evidence.list_for_handle(handle)
+    snap_root = Path.home() / ".argus" / "scope-snapshots" / handle
+    snaps = sorted(snap_root.glob("*.json")) if snap_root.exists() else []
+
+    console.print(Padding(Rule(title=f"[accent]{handle}[/]",
+                                characters="─"), (1, 0, 0, 0)))
+    header = (f"[muted]attempts=[/][accent]{len(rows)}[/]  "
+              f"[muted]wins=[/][accent]{wins}[/]  "
+              f"[muted]evidence=[/][accent]{len(buckets)}[/]  "
+              f"[muted]snaps=[/][accent]{len(snaps)}[/]  "
+              f"[muted]sev-mix=[/][accent]{_fmt_sev_mix(sev_mix)}[/]")
+    console.print(Padding(header, (0, 0, 1, 2)))
+
+    # Retro try-next and dead classes.
+    try:
+        from argus.retro import compute
+        r = compute(handle)
+        if r.try_next or r.dead:
+            retro_t = Table(box=None, padding=(0, 2),
+                             title="[muted]retro[/]")
+            retro_t.add_column("try-next", style="accent")
+            retro_t.add_column("dead", style="muted")
+            retro_t.add_row(", ".join(list(r.try_next)[:5]) or "—",
+                             ", ".join(c.vuln_class for c in r.dead[:5]) or "—")
+            console.print(Padding(retro_t, (0, 0, 1, 2)))
+    except Exception:
+        pass
+
+    # Journal timeline — last 15 rows.
+    if rows:
+        rows_sorted = sorted(rows, key=lambda x: x.get("ts", ""), reverse=True)[:15]
+        timeline = Table(box=None, padding=(0, 2),
+                          title=f"[muted]journal (last 15 of {len(rows)})[/]")
+        timeline.add_column("age", style="muted")
+        timeline.add_column("action", style="muted")
+        timeline.add_column("sev", style="muted")
+        timeline.add_column("class", style="muted")
+        timeline.add_column("technique", style="muted")
+        for e in rows_sorted:
+            age = _fmt_age(_parse_ts(e.get("ts", "")), now)
+            timeline.add_row(age, e.get("action", ""),
+                             e.get("severity", "") or "·",
+                             e.get("vuln_class", "") or "·",
+                             e.get("technique", "") or "·")
+        console.print(Padding(timeline, (0, 0, 1, 2)))
+
+    # Evidence buckets.
+    if buckets:
+        ev_t = Table(box=None, padding=(0, 2),
+                      title=f"[muted]evidence buckets ({len(buckets)})[/]")
+        ev_t.add_column("finding", style="accent")
+        ev_t.add_column("sev", style="muted")
+        ev_t.add_column("class", style="muted")
+        ev_t.add_column("title", style="muted")
+        ev_t.add_column("files", style="muted")
+        for b in buckets[:15]:
+            files = ", ".join(f"`{n}`" for n in b.get("_files", [])[:4])
+            ev_t.add_row(b.get("finding_id", ""), b.get("severity", ""),
+                         b.get("vuln_class", "") or "·",
+                         b.get("title", ""), files)
+        console.print(Padding(ev_t, (0, 0, 1, 2)))
+
+    # Vuln-class mix.
+    if vuln_classes:
+        parts = " · ".join(f"[accent]{k}[/] [muted]×{n}[/]"
+                           for k, n in vuln_classes.most_common(6))
+        console.print(Padding(f"[muted]vuln classes:[/] {parts}", (0, 0, 1, 2)))
+
+    if not rows and not buckets:
+        console.print(Padding(f"[muted]No journal rows or evidence for "
+                                f"{handle}. Try [accent]/target add "
+                                f"{handle}[/].", (0, 0, 1, 2)))
+
+
 def _handle_smart(agent: Agent, arg: str, console: Console) -> None:
     """/smart <handle> [--phase P] [--runtime R] [--run]
 
@@ -1087,10 +1283,17 @@ def _handle_smart(agent: Agent, arg: str, console: Console) -> None:
         return
     from argus.smart import plan as smart_plan
     p = smart_plan(handle, override_phase, override_runtime)
+    # If a campaign is active, thread its id into the bbcli invocation
+    # so journal rows written by this dispatch carry the campaign tag.
+    campaign_id = getattr(agent, "active_campaign_id", None)
+    if campaign_id:
+        p.argv = p.argv + ["--campaign-id", campaign_id]
     console.print(f"  [muted]handle:[/] [accent]{p.handle}[/]")
     console.print(f"  [muted]phase:[/]  [accent]{p.phase}[/]")
     console.print(f"  [muted]runtime:[/][accent] {p.runtime}[/]")
     console.print(f"  [muted]why:[/]    {p.rationale}")
+    if campaign_id:
+        console.print(f"  [muted]campaign:[/] [accent]{campaign_id}[/]")
     console.print(f"  [muted]argv:[/]   [accent]{' '.join(p.argv)}[/]")
     if agent.plan_mode:
         console.print("  [warn]plan mode: not dispatching[/]")
@@ -2906,6 +3109,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_smart(agent, arg, console)
     elif cmd == "import":
         _handle_import(agent, arg, console)
+    elif cmd == "target":
+        _handle_target(arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")

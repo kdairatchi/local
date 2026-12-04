@@ -391,7 +391,8 @@ def test_mcp_tools_list_shape():
     assert names == {"argus_digest", "argus_pick", "argus_retro",
                      "argus_journal_check", "argus_evidence_list",
                      "argus_scope_diff", "argus_lab_list",
-                     "argus_workflow_list", "argus_capture"}
+                     "argus_workflow_list", "argus_capture",
+                     "argus_evidence_delete"}
     for t in res["tools"]:
         assert "description" in t and "inputSchema" in t
 
@@ -1656,6 +1657,32 @@ def test_mcp_capture_creates_bucket_and_journal_row(tmp_path, monkeypatch):
     assert r["target"] == "acme" and r["severity"] == "high"
 
 
+def test_mcp_evidence_delete_tombstones_bucket(tmp_path, monkeypatch):
+    from argus import evidence
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL", tmp_path / "j.jsonl")
+    f = evidence.create_bucket("acme", title="X", mirror_to_journal=False)
+    res = _handle("tools/call", {"name": "argus_evidence_delete",
+                                   "arguments": {"handle": "acme",
+                                                  "finding_id": f.finding_id,
+                                                  "reason": "duplicate"}})
+    body = json.loads(res["content"][0]["text"])
+    assert body["deleted"] is True
+    assert (f.bucket() / "_deleted.json").exists()
+    assert evidence.is_deleted(f.bucket())
+    # Default listing hides it; include_deleted shows it.
+    assert evidence.list_for_handle("acme") == []
+    assert len(evidence.list_for_handle("acme", include_deleted=True)) == 1
+
+
+def test_mcp_evidence_delete_requires_both_ids():
+    from argus.mcp_server import _handle
+    with pytest.raises(ValueError, match="handle and finding_id"):
+        _handle("tools/call", {"name": "argus_evidence_delete",
+                                 "arguments": {"handle": "acme"}})
+
+
 def test_mcp_capture_missing_title_raises():
     from argus.mcp_server import _handle
     with pytest.raises(ValueError, match="title is required"):
@@ -1663,14 +1690,15 @@ def test_mcp_capture_missing_title_raises():
                                  "arguments": {"handle": "acme"}})
 
 
-def test_mcp_tool_count_nine():
+def test_mcp_tool_count_ten():
     from argus.mcp_server import _handle
     res = _handle("tools/list", {})
     names = {t["name"] for t in res["tools"]}
     assert names == {"argus_digest", "argus_pick", "argus_retro",
                      "argus_journal_check", "argus_evidence_list",
                      "argus_scope_diff", "argus_lab_list",
-                     "argus_workflow_list", "argus_capture"}
+                     "argus_workflow_list", "argus_capture",
+                     "argus_evidence_delete"}
 
 
 # ---------------------------------------------------------------------------
@@ -1766,6 +1794,85 @@ def test_journal_cli_capture_creates_bucket(tmp_path, monkeypatch, capsys):
 # ---------------------------------------------------------------------------
 # vulnx + searchsploit tools registered
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# target scaffolding
+# ---------------------------------------------------------------------------
+
+def test_target_add_creates_all_files_and_subdirs(tmp_path):
+    from argus import targets
+    td = targets.add("acme.com", program="acme", platform="hackerone",
+                      root=tmp_path)
+    assert td.handle == "acme.com"
+    assert td.existed is False
+    for name in ("SCOPE.md", "RULES.md", "INTEL.md"):
+        assert (td.path / name).exists()
+    for sub in targets.SUBDIRS:
+        assert (td.path / sub).is_dir()
+    scope_json = td.path / "scope" / "scope.json"
+    assert scope_json.exists()
+    data = json.loads(scope_json.read_text())
+    assert "acme.com" in data["in_scope"]
+
+
+def test_target_add_idempotent_preserves_edits(tmp_path):
+    from argus import targets
+    td = targets.add("acme.com", root=tmp_path)
+    scope_md = td.path / "SCOPE.md"
+    scope_md.write_text("my scope edits")
+    td2 = targets.add("acme.com", root=tmp_path)
+    assert td2.existed is True
+    assert "SCOPE.md" not in td2.files_created  # not re-written
+    assert scope_md.read_text() == "my scope edits"
+
+
+def test_target_list_returns_rows(tmp_path):
+    from argus import targets
+    targets.add("alpha", root=tmp_path)
+    targets.add("bravo", root=tmp_path)
+    rows = targets.list_all(root=tmp_path)
+    handles = {r["handle"] for r in rows}
+    assert handles == {"alpha", "bravo"}
+    for r in rows:
+        assert r["has_scope"] and r["has_rules"] and r["has_intel"]
+
+
+def test_target_show_returns_scope_json(tmp_path):
+    from argus import targets
+    targets.add("acme", root=tmp_path)
+    data = targets.show("acme", root=tmp_path)
+    assert data["handle"] == "acme"
+    assert "scope_json" in data
+    assert data["scope_json"]["in_scope"] == ["acme"]
+    assert "scope_md_head" in data
+
+
+# ---------------------------------------------------------------------------
+# workflow starter README
+# ---------------------------------------------------------------------------
+
+def test_workflow_install_writes_readme(tmp_path):
+    from argus import workflow
+    workflow.install_starters(tmp_path)
+    readme = tmp_path / "README.md"
+    assert readme.exists()
+    text = readme.read_text()
+    assert "$1" in text and "morning.wf mapbox.com" in text
+
+
+# ---------------------------------------------------------------------------
+# smart engine threads active campaign
+# ---------------------------------------------------------------------------
+
+def test_smart_plan_no_campaign_no_flag(tmp_path, monkeypatch):
+    """Vanilla plan does not add --campaign-id."""
+    from argus import smart
+    monkeypatch.setattr(smart, "_has_scope_drift", lambda h: False)
+    monkeypatch.setattr(smart, "_has_evidence", lambda h: False)
+    monkeypatch.setattr(smart, "_pick_runtime", lambda: "claude")
+    p = smart.plan("acme")
+    assert "--campaign-id" not in p.argv
+
 
 def test_vulnx_and_searchsploit_tools_registered():
     from argus.tools.registry import all_tools

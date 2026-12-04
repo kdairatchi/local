@@ -663,6 +663,117 @@ timeout_s = 0.1
 
 
 # ---------------------------------------------------------------------------
+# CVSS 3.1 Base score
+# ---------------------------------------------------------------------------
+
+def test_cvss_known_vectors():
+    from argus.cvss import compute
+    cases = [
+        ("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", 9.8, "Critical"),
+        ("AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:H", 8.8, "High"),
+        ("AV:N/AC:L/PR:N/UI:R/S:U/C:L/I:N/A:N", 4.3, "Medium"),
+        ("AV:N/AC:L/PR:N/UI:N/S:C/C:H/I:H/A:H", 10.0, "Critical"),
+        ("AV:L/AC:L/PR:L/UI:N/S:U/C:H/I:N/A:N", 5.5, "Medium"),
+    ]
+    for vec, score, sev in cases:
+        r = compute(vec)
+        assert abs(r.base_score - score) < 0.05, (vec, r.base_score)
+        assert r.severity == sev, (vec, r.severity)
+
+
+def test_cvss_parses_prefix_and_bare():
+    from argus.cvss import compute
+    with_prefix = compute("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+    bare = compute("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+    assert with_prefix.base_score == bare.base_score
+    assert with_prefix.vector == bare.vector
+
+
+def test_cvss_missing_metric_raises():
+    from argus.cvss import compute, CvssError
+    with pytest.raises(CvssError, match="missing"):
+        compute("AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H")
+
+
+def test_cvss_bad_value_raises():
+    from argus.cvss import compute, CvssError
+    with pytest.raises(CvssError, match="bad value"):
+        compute("AV:Q/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+
+
+# ---------------------------------------------------------------------------
+# scope diff
+# ---------------------------------------------------------------------------
+
+def test_scope_diff_first_run_takes_snapshot(tmp_path, monkeypatch):
+    from argus import scope_diff
+    monkeypatch.setattr(scope_diff, "SNAP_ROOT", tmp_path / "snap")
+    monkeypatch.setattr(scope_diff, "BBCLI_TARGETS", tmp_path / "targets")
+    live = tmp_path / "targets" / "x" / "scope" / "scope.json"
+    live.parent.mkdir(parents=True)
+    live.write_text('{"in_scope": ["*.x.com"]}')
+    d = scope_diff.diff("x")
+    assert d.empty()
+    assert "first snapshot" in d.baseline_ts
+
+
+def test_scope_diff_detects_added_and_removed(tmp_path, monkeypatch):
+    from argus import scope_diff
+    monkeypatch.setattr(scope_diff, "SNAP_ROOT", tmp_path / "snap")
+    monkeypatch.setattr(scope_diff, "BBCLI_TARGETS", tmp_path / "targets")
+    live = tmp_path / "targets" / "x" / "scope" / "scope.json"
+    live.parent.mkdir(parents=True)
+    live.write_text('{"in_scope": ["a.com", "b.com"],'
+                     ' "out_of_scope": ["z.com"]}')
+    scope_diff.snapshot("x")
+    live.write_text('{"in_scope": ["a.com", "c.com"],'
+                     ' "out_of_scope": []}')
+    d = scope_diff.diff("x")
+    assert d.added_in == ["c.com"]
+    assert d.removed_in == ["b.com"]
+    assert d.removed_out == ["z.com"]
+    assert not d.added_out
+
+
+def test_scope_diff_handles_object_identifiers(tmp_path, monkeypatch):
+    from argus import scope_diff
+    monkeypatch.setattr(scope_diff, "SNAP_ROOT", tmp_path / "snap")
+    monkeypatch.setattr(scope_diff, "BBCLI_TARGETS", tmp_path / "targets")
+    live = tmp_path / "targets" / "x" / "scope" / "scope.json"
+    live.parent.mkdir(parents=True)
+    live.write_text(json.dumps({"in_scope": [
+        {"asset_identifier": "api.x.com", "asset_type": "URL"},
+        {"asset_identifier": "x.com", "asset_type": "URL"},
+    ]}))
+    scope_diff.snapshot("x")
+    live.write_text(json.dumps({"in_scope": [
+        {"asset_identifier": "api.x.com", "asset_type": "URL"},
+    ]}))
+    d = scope_diff.diff("x")
+    assert d.removed_in == ["x.com"]
+
+
+def test_scope_diff_missing_scope_file(tmp_path, monkeypatch):
+    from argus import scope_diff
+    monkeypatch.setattr(scope_diff, "SNAP_ROOT", tmp_path / "snap")
+    monkeypatch.setattr(scope_diff, "BBCLI_TARGETS", tmp_path / "targets")
+    d = scope_diff.diff("missing")
+    assert d.empty()
+    assert "no live scope.json" in d.baseline_ts
+
+
+# ---------------------------------------------------------------------------
+# tool registry picks up new tools
+# ---------------------------------------------------------------------------
+
+def test_cvss_and_searxng_tools_registered():
+    from argus.tools.registry import all_tools
+    tools = all_tools()
+    assert "cvss_calc" in tools
+    assert "searxng" in tools
+
+
+# ---------------------------------------------------------------------------
 # user commands (.md slash commands)
 # ---------------------------------------------------------------------------
 

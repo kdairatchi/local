@@ -52,6 +52,13 @@ COMMANDS = {
     "export": "dump the current session as markdown: /export [--out path] [--with-system-prompt]",
     "share": "write a session dossier into ~/.argus/share and copy its file:// URL to the clipboard",
     "evidence": "PoC evidence bucket: /evidence capture <handle> --name <file> --from last-bbcli [--severity sev] [--vuln-class vc] [--title ...] · /evidence list <handle>",
+    "cvss": "CVSS 3.1 Base score — pure-Python calculator: /cvss <vector>",
+    "scope": "scope ops: /scope <handle> · /scope diff <handle> · /scope snapshot <handle>",
+    "intel": "pre-hunt intel surface: /intel <target> [vuln-class]  (bbcli intel + SearXNG CVE follow-up)",
+    "dedup": "check a lead against the reports DB: /dedup <handle> [--vuln-class vc]  (passthrough to bbcli)",
+    "chain": "chain candidates from a proven finding: /chain <handle> <finding>  (passthrough to bbcli)",
+    "replay": "replay a captured request: /replay <request-id>  (passthrough to bbcli)",
+    "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -88,6 +95,9 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
     ("Both modes · session export + evidence",
      ["export", "share", "evidence"],
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
+    ("Both modes · hunt cycle",
+     ["intel", "scope", "dedup", "chain", "replay", "retest", "cvss"],
+     "Pre-hunt intel, scope ops, dedup, chain-building, replay / retest, CVSS Base."),
     ("Both modes · settings",
      ["mode", "model", "settings", "profile", "effort"],
      "Flip between modes, swap model / profile, see live config."),
@@ -736,6 +746,140 @@ def _handle_evidence(agent: Agent, arg: str, console: Console) -> None:
     written = evidence.capture(f, name, payload)
     console.print(f"  [ok]Captured[/] [accent]{written}[/] "
                   f"[muted]— bucket={f.bucket()}[/]")
+
+
+def _handle_cvss(arg: str, console: Console) -> None:
+    """/cvss <vector>  — pure-Python CVSS 3.1 Base score.
+
+    Accepts 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H' or the shorter
+    form without the CVSS:3.1 prefix. Prints normalized vector, score,
+    severity, and sub-scores. For the LLM version of the same, use the
+    cvss_calc tool or the /cvss <vector> user command.
+    """
+    from argus.cvss import compute, CvssError
+    if not arg.strip():
+        console.print("  [err]Usage: /cvss <vector>[/]")
+        console.print("  [muted]Example: /cvss AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H[/]")
+        return
+    try:
+        r = compute(arg.strip())
+    except CvssError as e:
+        console.print(f"  [err]{e}[/]")
+        return
+    sev_color = {"Critical": "err", "High": "err", "Medium": "accent",
+                 "Low": "muted", "None": "muted"}[r.severity]
+    console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
+    console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
+    console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_scope(arg: str, console: Console) -> None:
+    """/scope <handle>              — print live scope via bbcli
+    /scope diff <handle>           — diff live scope against last snapshot
+    /scope snapshot <handle>       — take a snapshot now
+
+    The diff path catches the case where a bounty program silently
+    dropped a path from scope since the last snapshot was taken.
+    """
+    import shlex
+    from argus import scope_diff
+    tokens = shlex.split(arg) if arg else []
+    if not tokens:
+        console.print("  [err]Usage: /scope <handle>  ·  /scope diff <handle>  ·  /scope snapshot <handle>[/]")
+        return
+    sub = tokens[0]
+    if sub == "diff":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /scope diff <handle>[/]")
+            return
+        d = scope_diff.diff(tokens[1])
+        if d.empty():
+            console.print(f"  [ok]{d.summary()}[/]")
+            return
+        console.print(f"  [err]Scope changed since {d.baseline_ts}:[/]")
+        for item in d.removed_in:
+            console.print(f"    [err]− in-scope:[/] {item}")
+        for item in d.added_in:
+            console.print(f"    [ok]+ in-scope:[/] {item}")
+        for item in d.removed_out:
+            console.print(f"    [err]− out-of-scope:[/] {item}")
+        for item in d.added_out:
+            console.print(f"    [ok]+ out-of-scope:[/] {item}")
+        return
+    if sub == "snapshot":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /scope snapshot <handle>[/]")
+            return
+        out = scope_diff.snapshot(tokens[1])
+        if out is None:
+            console.print(f"  [err]No live scope.json for {tokens[1]!r} at "
+                          f"{scope_diff.BBCLI_TARGETS}/{tokens[1]}/scope/scope.json[/]")
+            return
+        console.print(f"  [ok]Snapshot[/] {out}")
+        return
+    # Default: /scope <handle>  →  bbcli scope passthrough
+    _run_bbcli(f"scope info {arg}", console)
+
+
+def _handle_intel(arg: str, console: Console) -> None:
+    """/intel <target> [class]  — bbcli intel + optional searxng follow-up.
+
+    The target is the first positional. If a second arg is given, it's
+    treated as a vuln-class hint and a SearXNG `cve` query runs against
+    it so you get the recent CVE surface alongside the picked-over
+    verdict.
+    """
+    import shlex
+    tokens = shlex.split(arg) if arg else []
+    if not tokens:
+        console.print("  [err]Usage: /intel <target> [vuln-class][/]")
+        return
+    target = tokens[0]
+    vuln_class = tokens[1] if len(tokens) > 1 else ""
+    _run_bbcli(f"intel {target}", console)
+    if vuln_class:
+        # Follow up with a SearXNG CVE query. Non-fatal if SearXNG is down.
+        from argus.tools.searxng import _resolve_argv
+        import subprocess as _sp
+        try:
+            argv = _resolve_argv()
+        except Exception as e:
+            console.print(f"  [muted]SearXNG unavailable: {e}[/]")
+            return
+        console.print(f"\n  [muted]── CVE surface for {vuln_class} on {target} ──[/]")
+        try:
+            p = _sp.run(argv + ["cve", f"{target} {vuln_class}"],
+                         capture_output=True, text=True, timeout=30)
+        except _sp.TimeoutExpired:
+            console.print("  [muted]SearXNG CVE query timed out (30s)[/]")
+            return
+        if p.returncode != 0:
+            console.print(f"  [muted]SearXNG exit={p.returncode}: {p.stderr[-200:]}[/]")
+            return
+        out = p.stdout.strip() or "(no results)"
+        console.print(Padding(out[:2000], (0, 0, 0, 2)))
+
+
+def _handle_bbcli_passthrough(name: str, arg: str, console: Console) -> None:
+    """One handler for /dedup, /chain, /replay, /retest — all map to a
+    bbcli subcommand with the same name. Keeps argus's slash surface
+    aligned with the workspace CLI without re-implementing the logic.
+
+    Commands not present in bbcli emit a clear error with the bbcli
+    command line the operator can wire up.
+    """
+    # Known-safe passthrough map (bbcli already exposes these).
+    passthrough = {
+        "dedup": "dedup",
+        "chain": "chain",       # bbcli chain <handle> <finding>
+        "replay": "replay",     # bbcli replay <request-id>
+        "retest": "retest",     # bbcli retest <finding>
+    }
+    sub = passthrough.get(name)
+    if not sub:
+        console.print(f"  [err]Unknown passthrough command /{name}[/]")
+        return
+    _run_bbcli(f"{sub} {arg}".strip(), console)
 
 
 def _handle_revert(agent: Agent, console: Console) -> None:
@@ -1968,6 +2112,14 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_share(agent, arg, console)
     elif cmd == "evidence":
         _handle_evidence(agent, arg, console)
+    elif cmd == "cvss":
+        _handle_cvss(arg, console)
+    elif cmd == "scope":
+        _handle_scope(arg, console)
+    elif cmd == "intel":
+        _handle_intel(arg, console)
+    elif cmd in ("dedup", "chain", "replay", "retest"):
+        _handle_bbcli_passthrough(cmd, arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")

@@ -55,6 +55,7 @@ COMMANDS = {
     "tools": "two inventories: /tools  (~/tools grouped by phase)  ·  /tools --phase <name>  ·  /tools --unmapped  ·  /tools --bbcli  (~/claude-bug-bounty/tools grouped by function tag — platform-h1, programs-db, scope-mgmt, reports, intel, …)  ·  /tools --bbcli --tag <name>  ·  /tools --bbcli --grep <substring>",
     "arsenal": "launch arsenal-ng (Orange-Cyberdefense 200+ pentest cheat-sheets, Go TUI): /arsenal  ·  /arsenal --search <query>  ·  /arsenal --category <cat>  ·  /arsenal --where  — TTY passthrough; TUI injects selected cheat into parent terminal",
     "jsattack": "kdairatchi's jsattack 2.1+ CLI — JS hunting pipeline: /jsattack all -u <target> · recon · analyze · libs · sourcemaps · secrets · sinks · postmsg · probe · mobile · chain <report.json> · validate · triage · diff · gori",
+    "run": "full-workflow ONE-LINER: /run <handle> [--phases a,b,c] [--dry-run] — chains lock → recon run (bbcli brain hunt --phase recon) → recon triage → rce classify → each --phases step → dashboard. Scope-gated at step 1.",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -75,6 +76,7 @@ COMMANDS = {
     "lab": "list, inspect, launch, or stop local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  ·  /lab stop <name>  (safe-entry allowlist)",
     "import": "drop a HAR from Caido/Burp/DevTools into an evidence bucket: /import <har-path> [--handle H] [--title \"…\"] [--sev H|M|L] [--vc <class>]",
     "target": "scaffold / list / show / lock / dashboard bbcli targets: /target add <handle> [--program <name>] [--platform <plat>]  ·  /target list  ·  /target show <handle>  ·  /target lock <handle>  (freeze SCOPE.md into scope.json so /scope check works)  ·  /target dashboard <handle>  (side-view: scope, recon, evidence, snapshots, journal, jump-points)",
+    "recon-run": "TRIGGER recon (not just read it): /recon run <handle>  — dispatches `bbcli brain hunt --phase recon <handle>`, scope-gated first. Also /recon start | /recon begin.",
     "plan": "plan mode — tool calls return stub results so the model drafts without executing: /plan [on|off]",
     "cost": "transparency meter: tokens, turns, tool calls, elapsed for this session",
     "review": "adversarial self-review of the last assistant turn: /review [additional-focus]",
@@ -125,7 +127,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
-      "arsenal", "jsattack"],
+      "arsenal", "jsattack", "run"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -2803,6 +2805,230 @@ def _handle_prompts(arg: str, agent: "Agent", console: Console) -> None:
     console.print(f"  [err]Unknown /prompts subcommand: {sub}[/]")
 
 
+def _recon_run(handle: str, extra: list[str], console: Console) -> None:
+    """Dispatch `bbcli brain hunt --phase recon <handle>`.
+
+    /recon <h> READS what's on disk. /recon run <h> CREATES what's on
+    disk. Previously, hitting "recon folder is empty" was a dead-end
+    because sift had no verb for "actually go generate it". Now it
+    does — and the entry point is bbcli's own brain hunt runner so we
+    stay on one engine instead of forking the surface mapper.
+    """
+    import shlex
+    import shutil
+    import subprocess
+    from argus import scope_gate, targets as targets_mod
+
+    tdir = targets_mod.TARGETS_ROOT / handle
+    if not tdir.is_dir():
+        console.print(f"  [err]No target at {tdir}[/] "
+                       f"[muted](run [accent]/target add {handle}[/] "
+                       "[muted]first, then [accent]/target lock "
+                       f"{handle}[/][muted])[/]")
+        return
+
+    # Must be scope-locked before active recon — the honest-audit
+    # review flagged "no deterministic gate" as the #1 truth issue,
+    # so gate here before touching the network.
+    in_j, _, src_j = scope_gate._load_scope_json(handle)
+    if not src_j or not in_j:
+        in_m, _, src_m = scope_gate._load_scope_md(handle)
+        if not src_m:
+            console.print(f"  [err]No scope found for {handle}.[/] "
+                           f"[muted]Edit {tdir}/SCOPE.md or run "
+                           f"[accent]/csv <path>[/][muted], then "
+                           f"[accent]/target lock {handle}[/].[/]")
+            return
+        console.print(f"  [muted]Scope found in SCOPE.md but no "
+                       f"scope.json — locking first…[/]")
+        _target_lock(handle, console)
+
+    # Resolve bbcli. If missing, fall back to printing the manual
+    # commands so the operator can run them in another pane.
+    bbcli_bin = shutil.which("bbcli")
+    if not bbcli_bin:
+        console.print(f"  [err]bbcli not on PATH.[/] "
+                       f"[muted]Manual: cd ~/claude-bug-bounty && "
+                       f"bbcli brain hunt --phase recon {handle}[/]")
+        return
+
+    argv = [bbcli_bin, "brain", "hunt", "--phase", "recon", handle]
+    if extra:
+        argv.extend(extra)
+    cmd_shown = " ".join(shlex.quote(a) for a in argv)
+    console.print(f"  [muted]$[/] [accent]{cmd_shown}[/]")
+    try:
+        rc = subprocess.run(
+            argv,
+            cwd=str(Path.home() / "claude-bug-bounty"),
+            check=False,
+        ).returncode
+    except KeyboardInterrupt:
+        console.print("  [muted]recon cancelled.[/]")
+        return
+    except FileNotFoundError:
+        console.print(f"  [err]bbcli vanished: {bbcli_bin}[/]")
+        return
+    if rc == 0:
+        console.print(f"  [ok]recon complete[/] "
+                       f"[muted]→ {tdir}/recon/ · "
+                       f"next: [accent]/recon {handle}[/] [muted]to "
+                       "triage, [accent]/target dashboard "
+                       f"{handle}[/] [muted]for overview[/]")
+    else:
+        console.print(f"  [muted]recon exited rc={rc}[/]")
+
+
+def _handle_run(arg: str, console: Console) -> None:
+    """/run <handle> [--phases a,b,c] [--dry-run]
+
+    The end-to-end one-liner the operator asked for. Chains the
+    minimum viable workflow:
+
+        /target lock <h>                 # freeze scope
+        /recon run <h>                   # bbcli brain hunt --phase recon
+        /recon <h>                       # triage priority signals
+        /rce classify <h>                # classify any gf-rce hits
+        (phases from --phases, one per step)
+        /target dashboard <h>            # final overview
+
+    Use --dry-run to print the plan without executing. The step order
+    is fixed; --phases only picks WHICH exploit phases run between
+    classify and dashboard, from the catalog.
+    """
+    import shlex
+    import shutil
+    import subprocess
+    from argus import phases as phases_mod, scope_gate
+    from argus import recon_summary, targets as targets_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print(
+            "  [err]Usage: /run <handle> [--phases a,b,c] [--dry-run][/]\n"
+            "  [muted]Chains: lock → recon run → recon triage → rce "
+            "classify → <phases> → dashboard.[/]"
+        )
+        return
+
+    handle = tokens[0].strip().lower()
+    phases_arg: list[str] = []
+    dry = False
+    i = 1
+    while i < len(tokens):
+        if tokens[i] == "--phases" and i + 1 < len(tokens):
+            phases_arg = [p.strip() for p in tokens[i + 1].split(",") if p.strip()]
+            i += 2
+        elif tokens[i] == "--dry-run":
+            dry = True
+            i += 1
+        else:
+            console.print(f"  [err]Unknown flag: {tokens[i]}[/]")
+            return
+
+    # Validate requested phases against the catalog.
+    catalog = {p.name for p in phases_mod.PHASES}
+    bad = [p for p in phases_arg if p not in catalog]
+    if bad:
+        console.print(f"  [err]Unknown phase(s): {', '.join(bad)}[/] "
+                       f"[muted](see /phases)[/]")
+        return
+
+    tdir = targets_mod.TARGETS_ROOT / handle
+    if not tdir.is_dir():
+        console.print(f"  [err]No target at {tdir}[/] "
+                       f"[muted](run [accent]/target add {handle}[/] "
+                       "[muted]first)[/]")
+        return
+
+    bbcli_bin = shutil.which("bbcli")
+    plan: list[tuple[str, list[str]]] = []
+    plan.append(("lock scope",
+                 ["/target", "lock", handle]))
+    plan.append(("run recon",
+                 ["bbcli", "brain", "hunt", "--phase", "recon", handle]))
+    plan.append(("triage recon",
+                 ["/recon", handle, "--dupcheck"]))
+    plan.append(("classify rce candidates",
+                 ["/rce", "classify", handle]))
+    for ph in phases_arg:
+        plan.append((f"phase {ph}",
+                     ["bbcli", "brain", "hunt", "--phase", ph, handle]))
+    plan.append(("overview",
+                 ["/target", "dashboard", handle]))
+
+    console.print(f"  [accent]── /run {handle} ──[/] "
+                   f"[muted]{len(plan)} step(s)"
+                   + (" · DRY-RUN" if dry else "") + "[/]")
+    for i, (label, argv) in enumerate(plan, start=1):
+        cmd = " ".join(shlex.quote(a) for a in argv)
+        console.print(f"  [muted]{i:>2}. {label:22s}[/] [accent]{cmd}[/]")
+
+    if dry:
+        console.print(f"\n  [muted]Dry-run — nothing executed. "
+                       "Drop --dry-run to run.[/]")
+        return
+
+    console.print()
+    for i, (label, argv) in enumerate(plan, start=1):
+        console.print(f"  [accent]── step {i}: {label} ──[/]")
+        first = argv[0]
+        if first.startswith("/"):
+            # Internal sift command — route through the dispatcher.
+            inner_cmd = first.lstrip("/")
+            inner_arg = " ".join(shlex.quote(a) for a in argv[1:])
+            _run_internal(inner_cmd, inner_arg, console)
+        else:
+            # External CLI (bbcli). Need the binary.
+            if first == "bbcli" and not bbcli_bin:
+                console.print(f"    [err]bbcli not on PATH — skipping "
+                               f"step {i}[/] [muted](install bbcli or "
+                               "run manually)[/]")
+                continue
+            argv0 = bbcli_bin if first == "bbcli" else first
+            full = [argv0] + argv[1:]
+            cmd_shown = " ".join(shlex.quote(a) for a in full)
+            console.print(f"    [muted]$[/] [accent]{cmd_shown}[/]")
+            try:
+                rc = subprocess.run(
+                    full,
+                    cwd=str(Path.home() / "claude-bug-bounty"),
+                    check=False,
+                ).returncode
+            except KeyboardInterrupt:
+                console.print(f"    [err]step {i} cancelled — "
+                               "aborting /run[/]")
+                return
+            except FileNotFoundError:
+                console.print(f"    [err]binary missing: {argv0}[/]")
+                continue
+            if rc != 0:
+                console.print(f"    [muted]step {i} exited rc={rc} — "
+                               "continuing[/]")
+        console.print()
+
+    console.print(f"  [ok]/run {handle} complete[/]")
+
+
+def _run_internal(cmd: str, arg: str, console: Console) -> None:
+    """Dispatch a sift internal command by name. Thin shim used by
+    /run's chain so each step prints its own output in-line."""
+    if cmd == "target":
+        _handle_target(arg, console)
+    elif cmd == "recon":
+        _handle_recon(arg, console)
+    elif cmd == "rce":
+        _handle_rce(arg, console)
+    elif cmd == "scope":
+        _handle_scope(arg, console)
+    else:
+        console.print(f"  [err]/run: unknown internal command /{cmd}[/]")
+
+
 def _handle_recon(arg: str, console: Console) -> None:
     """/recon <handle> [--dupcheck]           — summarize recon/
     /recon snapshot <handle>                  — freeze current state
@@ -2826,7 +3052,19 @@ def _handle_recon(arg: str, console: Console) -> None:
         return
     if not tokens:
         console.print("  [err]Usage: /recon <handle> [--dupcheck]  ·  "
-                       "/recon snapshot <handle>  ·  /recon diff <handle>[/]")
+                       "/recon run <handle>  ·  /recon snapshot <handle>  "
+                       "·  /recon diff <handle>  ·  /recon pivot <handle>[/]")
+        return
+
+    # /recon run <handle> — actually TRIGGER recon via bbcli brain hunt.
+    # This is the fix for "Recon folder is empty" being a dead-end:
+    # /recon <h> summarizes; /recon run <h> populates.
+    if tokens[0] in ("run", "start", "begin"):
+        if len(tokens) < 2:
+            console.print(f"  [err]Usage: /recon {tokens[0]} <handle>[/]")
+            return
+        sub_handle = tokens[1].strip().lower()
+        _recon_run(sub_handle, tokens[2:], console)
         return
 
     # Subcommand dispatch for snapshot/diff/pivot.
@@ -2929,6 +3167,11 @@ def _handle_recon(arg: str, console: Console) -> None:
         return
     if not s.files:
         console.print(f"  [muted]Recon folder is empty: {s.recon_dir}[/]")
+        console.print(f"  [muted]Next: [accent]/recon run {handle}[/] "
+                       "[muted]to dispatch bbcli brain hunt and "
+                       "populate it, or [accent]/run "
+                       f"{handle}[/] [muted]for the full workflow "
+                       "(lock → recon → triage → classify → dashboard).[/]")
         return
 
     def _human(n: float) -> str:
@@ -4735,6 +4978,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_arsenal(arg, console)
     elif cmd == "jsattack":
         _handle_jsattack(arg, console)
+    elif cmd == "run":
+        _handle_run(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

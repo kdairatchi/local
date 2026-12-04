@@ -1,3 +1,4 @@
-"""Argus: a local coding agent built around llama.cpp's prompt cache."""
+"""sift (forked from Argus): a local coding + pentest agent with
+bbcli integration, journal-aware memory, and three LLM backends."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

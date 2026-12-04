@@ -424,10 +424,13 @@ class TerminalUI:
     # -- banner ------------------------------------------------------------------------
 
     def banner(self, model: str, n_ctx: int, cwd: str, session: str, extra: list[str]) -> None:
+        # sift emblem — a triangular prism that splits light, mirroring the
+        # tool's job: split one target's attack surface into usable rays.
+        # Upstream Argus emblem lives in docs/ATTRIBUTION.md.
         logo = Text.from_markup(
-            "[accent]  ▟█▙ [eye]◉[/] ▟█▙[/]   [bold accent]A R G U S[/]  [muted]· the hundred-eyed watchman[/]\n"
-            "[eye]  ◉[/] [accent]█████[/] [eye]◉[/]   [muted]designed by[/] Faiyaz Ahmad\n"
-            "[accent]  ▜█▛ [eye]◉[/] ▜█▛[/]   [eye underline]youtube.com/c/BePracticalTech[/]")
+            "[accent]    ╱╲[/]      [bold accent]S I F T[/]  [muted]· split the surface that pays[/]\n"
+            "[accent]   ╱  ╲[/]     [muted]fork of[/] [eye]Argus[/] [muted]by Faiyaz Ahmad[/]\n"
+            "[accent]  ╱____╲[/]    [eye underline]github.com/kdairatchi/local[/]")
         info = Table.grid(padding=(0, 1))
         info.add_column(style="muted", justify="right")
         info.add_column()

@@ -1,0 +1,22 @@
+# morning.wf — quick cadence start, run before your first hunt turn.
+# `argus /workflow ~/.argus/workflows/morning.wf <handle>` or wire to
+# CronLord for a weekday 8am run.
+#
+# Replace the HANDLE placeholder before scheduling, or invoke with a
+# bbcli-first mode where /workflow passes $1 implicitly.
+
+# 1. Sanity: journal integrity + scope snapshot. Cheap, cheap.
+retro $1
+
+# 2. Light recon — refresh surface against last snapshot. --ports
+# narrows the scan to the common ingress ports so cost stays low.
+rscan $1 --ports 80,443,8080,8443
+
+# 3. Headline hunt — code-audit phase is the quietest, no live probes.
+# Switch --phase to http-fuzz when the day is a hunting day, not a
+# planning day.
+bbcli brain hunt $1 --phase code-audit
+
+# 4. Dump the day's starting position to a file — useful for a shift
+# handoff or when you come back after lunch.
+report $1 --out /tmp/$1-morning-$DATE.md

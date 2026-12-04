@@ -1,0 +1,21 @@
+# nightly-sweep.wf — low-noise overnight pass across a handful of
+# handles. Replace the HANDLE lines with your targets; wire to
+# CronLord for a nightly 3am run.
+#
+# Low-noise: each step is a scanner invocation plus a retro; no live
+# brain hunt (which would open auth state and leave user-visible
+# sessions). Aggressive hunts belong in /autopilot, not here.
+
+# ── Handle 1 ──
+rscan HANDLE_1 --ports 80,443
+retro HANDLE_1
+
+# ── Handle 2 ──
+rscan HANDLE_2 --ports 80,443
+retro HANDLE_2
+
+# ── Roll-up — one combined journal snapshot ──
+# report-all is a convenience: emits a single file listing every
+# recent handle the workspace has seen. Comment out if you prefer
+# per-handle reports.
+bbcli report-all --since 24h --out /tmp/nightly-$DATE.md

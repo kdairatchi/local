@@ -45,6 +45,26 @@ from pathlib import Path
 
 
 HOOKS_PATH = Path.home() / ".argus" / "hooks.toml"
+# Starter pack shipped with the wheel — operators can copy it into
+# place with `install_starter()` instead of writing from scratch.
+STARTER_PATH = Path(__file__).parent / "hooks_starter" / "hooks.toml"
+
+
+def install_starter(target: Path | None = None) -> tuple[bool, Path]:
+    """Copy the starter hooks.toml to `target` (default HOOKS_PATH).
+    Returns (copied, path). Never overwrites an existing file — a
+    user's edits always win."""
+    target = target or HOOKS_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if target.exists():
+        return False, target
+    if not STARTER_PATH.exists():
+        return False, target
+    try:
+        target.write_text(STARTER_PATH.read_text())
+        return True, target
+    except OSError:
+        return False, target
 
 
 EVENTS = ("pre_tool_use", "post_tool_use",

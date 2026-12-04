@@ -102,6 +102,75 @@ def _tool_journal_check(args: dict) -> dict:
                          "text": json.dumps(body, indent=2)}]}
 
 
+def _tool_evidence_list(args: dict) -> dict:
+    """List evidence buckets for one handle or all handles."""
+    from argus import evidence
+    handle = args.get("handle", "")
+    if handle:
+        rows = evidence.list_for_handle(handle)
+        body = {"handle": handle, "buckets": rows}
+    else:
+        rows = []
+        root = evidence.EVIDENCE_ROOT
+        if root.exists():
+            for hroot in sorted(root.iterdir()):
+                if not hroot.is_dir():
+                    continue
+                for b in evidence.list_for_handle(hroot.name):
+                    rows.append(b)
+        body = {"handle": None, "buckets": rows}
+    return {"content": [{"type": "text",
+                         "text": json.dumps(body, indent=2)}]}
+
+
+def _tool_scope_diff(args: dict) -> dict:
+    """Compare live scope against the last snapshot for a handle."""
+    from argus.scope_diff import diff
+    handle = args.get("handle")
+    if not handle or not isinstance(handle, str):
+        raise ValueError("handle is required (string)")
+    d = diff(handle)
+    body = {
+        "handle": d.handle,
+        "baseline_ts": d.baseline_ts,
+        "current_ts": d.current_ts,
+        "added_in": list(d.added_in),
+        "removed_in": list(d.removed_in),
+        "added_out": list(d.added_out),
+        "removed_out": list(d.removed_out),
+    }
+    return {"content": [{"type": "text",
+                         "text": json.dumps(body, indent=2)}]}
+
+
+def _tool_lab_list(args: dict) -> dict:
+    """Discover local lab directories (read-only)."""
+    from argus import lab
+    labs = lab.discover()
+    body = {"labs": [
+        {"name": l.name, "path": str(l.path),
+         "entry_points": l.entry_points,
+         "launchable": lab.pick_launch(l) is not None,
+         "readme_head": l.readme_head[:200]}
+        for l in labs
+    ]}
+    return {"content": [{"type": "text",
+                         "text": json.dumps(body, indent=2)}]}
+
+
+def _tool_workflow_list(args: dict) -> dict:
+    """List workflow files installed under ~/.argus/workflows/."""
+    from argus import workflow as wf_mod
+    files = sorted(wf_mod.WORKFLOWS_DIR.glob("*.wf")) if wf_mod.WORKFLOWS_DIR.exists() else []
+    body = {"workflows": [
+        {"name": f.stem, "path": str(f),
+         "head": "\n".join(f.read_text(errors="replace").splitlines()[:8])}
+        for f in files
+    ]}
+    return {"content": [{"type": "text",
+                         "text": json.dumps(body, indent=2)}]}
+
+
 TOOLS = {
     "argus_digest": {
         "fn": _tool_digest,
@@ -165,6 +234,69 @@ TOOLS = {
                            "schema-version mismatches, missing / future / "
                            "prehistoric timestamps. Returns a JSON summary "
                            "with up to 50 issues.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    },
+    "argus_evidence_list": {
+        "fn": _tool_evidence_list,
+        "schema": {
+            "description": "List evidence buckets. Pass handle for one "
+                           "target; omit it for every target. Each bucket "
+                           "has handle, finding_id, severity, vuln_class, "
+                           "title, ts, _bucket path, and the files in it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handle": {"type": "string",
+                                "description": "Program handle (omit for all)."},
+                },
+                "additionalProperties": False,
+            },
+        },
+    },
+    "argus_scope_diff": {
+        "fn": _tool_scope_diff,
+        "schema": {
+            "description": "Diff live bbcli scope.json against the last "
+                           "snapshot for a handle. Returns added/removed "
+                           "in-scope and out-of-scope lists plus "
+                           "baseline_ts and current_ts. First run writes a "
+                           "baseline and returns an empty diff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handle": {"type": "string"},
+                },
+                "required": ["handle"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    "argus_lab_list": {
+        "fn": _tool_lab_list,
+        "schema": {
+            "description": "Discover local lab directories (dirs under ~ "
+                           "matching /lab-ish/i). Read-only; does not "
+                           "start services. Returns name, path, "
+                           "entry_points, launchable flag, and README head.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    },
+    "argus_workflow_list": {
+        "fn": _tool_workflow_list,
+        "schema": {
+            "description": "List workflows installed at "
+                           "~/.argus/workflows/*.wf, with the first 8 "
+                           "lines of each so a caller can see what the "
+                           "workflow does without opening the file.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},

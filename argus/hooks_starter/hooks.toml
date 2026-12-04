@@ -1,0 +1,46 @@
+# Argus hook starter pack — copy to ~/.argus/hooks.toml
+#
+# Hooks are shell commands that fire on lifecycle events. Install this
+# pack with `/hooks install`; after that, edit ~/.argus/hooks.toml to
+# suit your workflow.
+#
+# Templating:
+#   {tool}       — tool name (bbcli, rscan, bash, …)
+#   {arg0}…{argN} — positional args as strings
+#   {args_json}  — all args as a JSON object
+#   {target}     — the pilot target (pilot_start / pilot_end only)
+#
+# on_nonzero:
+#   "block"  — abort the tool call with an error
+#   "warn"   — print a warning but let the tool run
+#   omitted  — exit code ignored
+
+
+# ── Session start ────────────────────────────────────────────────────
+# Run the integrity check so we notice a corrupt journal before any
+# work is written on top of it.
+[[session_start]]
+command = "argus-journal check"
+
+# ── Pre-tool guard ───────────────────────────────────────────────────
+# Any bbcli call that mentions a handle must pass scope check first.
+# Set on_nonzero = "block" to make this a hard gate once your scope
+# files are complete; starting as "warn" to avoid surprises.
+[[pre_tool_use]]
+match = "bbcli"
+command = "sh -c 'echo \"[pre] bbcli {args_json}\" >> ~/.argus/hook.log'"
+on_nonzero = "warn"
+
+# ── Post-tool log ────────────────────────────────────────────────────
+# Every recon scan writes a line to ~/.argus/rscan.log so you have a
+# tail-friendly history outside the shared journal.
+[[post_tool_use]]
+match = "rscan"
+command = "sh -c 'echo \"{args_json}\" >> ~/.argus/rscan.log'"
+
+# ── Pilot lifecycle ──────────────────────────────────────────────────
+[[pilot_start]]
+command = "sh -c 'echo \"start {target} $(date -Is)\" >> ~/.argus/pilot.log'"
+
+[[pilot_end]]
+command = "sh -c 'echo \"end   {target} $(date -Is)\" >> ~/.argus/pilot.log'"

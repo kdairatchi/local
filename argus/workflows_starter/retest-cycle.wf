@@ -1,0 +1,19 @@
+# retest-cycle.wf — run against a handle you've already reported bugs
+# on, to see what's been fixed and what's still live. Schedule weekly
+# in CronLord to catch silent fixes AND regression re-opens.
+
+# 1. Journal retro — see every finding we've logged for this handle.
+retro $1
+
+# 2. Scope diff — a handle whose scope just shrank will make `retest`
+# noisy. /scope diff on the slash side writes a snapshot; this step
+# just surfaces whatever bbcli already has recorded.
+bbcli scope $1
+
+# 3. Replay surface — list capture ids from the shared history so the
+# operator can replay each in turn.
+bbcli list-captures $1 --since 14d
+
+# 4. Report the whole handle to a dated file. If replays pass or fail,
+# the next commit of the report is a before/after artifact.
+report $1 --out /tmp/$1-retest-$DATE.md

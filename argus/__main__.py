@@ -66,6 +66,9 @@ COMMANDS = {
     "plan": "plan mode — tool calls return stub results so the model drafts without executing: /plan [on|off]",
     "cost": "transparency meter: tokens, turns, tool calls, elapsed for this session",
     "review": "adversarial self-review of the last assistant turn: /review [additional-focus]",
+    "hooks": "lifecycle hooks config: /hooks  ·  /hooks install  — copies starter hooks.toml",
+    "capture": "unified finding + evidence + journal capture: /capture <handle> --title \"…\" [--sev H|M|L] [--vc <class>] [--har <path>] [--notes <text>]",
+    "search": "friendly searxng wrapper: /search <query>  ·  /search --cve <q>  ·  /search --disclosed <handle>  ·  /search --subs <domain>",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -519,6 +522,11 @@ def _handle_campaign(agent: Agent, arg: str, console: Console) -> None:
 
 def _handle_workflow(arg: str, console: Console) -> None:
     """/workflow <path> [--continue-on-error] — run a workflow file.
+    /workflow install                        — copy starter .wf files
+                                                 (morning, retest-cycle,
+                                                  nightly-sweep) to
+                                                 ~/.argus/workflows/
+    /workflow list                           — list installed workflows
 
     Format: one step per line.
         bbcli <subcommand> <args...>
@@ -528,10 +536,34 @@ def _handle_workflow(arg: str, console: Console) -> None:
     Variables: $DATE, $EPOCH. Comments: #. Continuation: trailing \\.
     """
     import shlex
+    from argus import workflow as wf_mod
     from argus.workflow import run as wf_run
     tokens = shlex.split(arg) if arg else []
+    if tokens and tokens[0] == "install":
+        n = wf_mod.install_starters()
+        if n == 0:
+            console.print(f"  [muted]Nothing new to install — every starter "
+                          f"already exists at {wf_mod.WORKFLOWS_DIR}[/]")
+        else:
+            console.print(f"  [ok]Installed[/] {n} starter workflow(s) "
+                          f"[muted]→ {wf_mod.WORKFLOWS_DIR}[/]")
+        return
+    if tokens and tokens[0] == "list":
+        wf_mod.WORKFLOWS_DIR.mkdir(parents=True, exist_ok=True)
+        files = sorted(wf_mod.WORKFLOWS_DIR.glob("*.wf"))
+        if not files:
+            console.print(f"  [muted]No workflows at {wf_mod.WORKFLOWS_DIR}[/]")
+            console.print("  [muted]Run [accent]/workflow install[/] [muted]to copy starters.[/]")
+            return
+        t = Table(box=None, padding=(0, 2))
+        t.add_column("name", style="accent"); t.add_column("path", style="muted")
+        for f in files:
+            t.add_row(f.stem, str(f))
+        console.print(Padding(t, (0, 0, 0, 2)))
+        return
     if not tokens:
-        console.print("  [err]Usage: /workflow <path> [--continue-on-error][/]")
+        console.print("  [err]Usage: /workflow <path> [--continue-on-error]  ·  "
+                      "/workflow install  ·  /workflow list[/]")
         return
     cont = False
     path: Path | None = None
@@ -759,6 +791,150 @@ def _handle_evidence(agent: Agent, arg: str, console: Console) -> None:
     written = evidence.capture(f, name, payload)
     console.print(f"  [ok]Captured[/] [accent]{written}[/] "
                   f"[muted]— bucket={f.bucket()}[/]")
+
+
+def _handle_hooks(arg: str, console: Console) -> None:
+    """/hooks           — show the live hook config file path + spec count
+    /hooks install    — copy the starter hooks.toml if one isn't present
+    """
+    from argus import hooks
+    arg = arg.strip()
+    if arg == "install":
+        copied, path = hooks.install_starter()
+        if copied:
+            console.print(f"  [ok]Installed starter[/] [muted]→ {path}[/]")
+            console.print("  [muted]Edit it to suit your workflow; "
+                          "argus loads it on next session start.[/]")
+        elif path.exists():
+            console.print(f"  [muted]Already present at {path} — "
+                          f"not overwriting your edits.[/]")
+        else:
+            console.print(f"  [err]Could not install starter to {path}[/]")
+        return
+    # Default: status
+    if not hooks.HOOKS_PATH.exists():
+        console.print(f"  [muted]No hooks config at {hooks.HOOKS_PATH}[/]")
+        console.print("  [muted]Run [accent]/hooks install[/] [muted]to seed a starter.[/]")
+        return
+    specs = hooks._load_specs()
+    t = Table(box=None, padding=(0, 2))
+    t.add_column("event", style="accent"); t.add_column("count", style="muted")
+    for event in hooks.EVENTS:
+        n = len(specs.get(event, []))
+        if n:
+            t.add_row(event, str(n))
+    console.print(Padding(t, (0, 0, 0, 2)))
+    console.print(f"  [muted]Config: {hooks.HOOKS_PATH}[/]")
+
+
+def _handle_capture(agent: Agent, arg: str, console: Console) -> None:
+    """/capture <handle> --title "<title>" [--sev H|M|L] [--vc <class>]
+                [--har <path>] [--notes <text>]
+
+    Unified: one command writes a journal entry, creates an evidence
+    bucket, and (if --har is given) copies the HAR into it. Closes the
+    loop that /finding and /evidence used to split.
+    """
+    import shlex
+    from argus import evidence
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /capture <handle> --title \"<title>\" "
+                      "[--sev H|M|L] [--vc <class>] [--har <path>] "
+                      "[--notes <text>][/]")
+        return
+    handle = tokens[0]
+    kwargs = {"severity": "medium", "vuln_class": "", "title": "",
+              "har": None, "notes": ""}
+    i = 1
+    sev_map = {"H": "high", "M": "medium", "L": "low",
+               "C": "critical", "I": "info"}
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("--title",) and i + 1 < len(tokens):
+            kwargs["title"] = tokens[i + 1]; i += 2; continue
+        if t in ("--sev", "--severity") and i + 1 < len(tokens):
+            v = tokens[i + 1]
+            kwargs["severity"] = sev_map.get(v.upper(), v.lower())
+            i += 2; continue
+        if t in ("--vc", "--vuln-class") and i + 1 < len(tokens):
+            kwargs["vuln_class"] = tokens[i + 1]; i += 2; continue
+        if t == "--har" and i + 1 < len(tokens):
+            kwargs["har"] = tokens[i + 1]; i += 2; continue
+        if t == "--notes" and i + 1 < len(tokens):
+            kwargs["notes"] = tokens[i + 1]; i += 2; continue
+        console.print(f"  [err]Unknown /capture argument: {t}[/]")
+        return
+    if not kwargs["title"]:
+        console.print("  [err]/capture requires --title \"<title>\"[/]")
+        return
+    f = evidence.create_bucket(handle,
+                                severity=kwargs["severity"],
+                                vuln_class=kwargs["vuln_class"],
+                                title=kwargs["title"])
+    bucket = f.bucket()
+    if kwargs["har"]:
+        har_src = Path(kwargs["har"]).expanduser()
+        if har_src.exists():
+            evidence.capture(f, "request.har", har_src.read_bytes())
+        else:
+            console.print(f"  [warn]HAR not found: {har_src}[/]")
+    if kwargs["notes"]:
+        evidence.capture(f, "notes.md", kwargs["notes"])
+    console.print(f"  [ok]Captured[/] {f.finding_id} "
+                  f"[muted]({kwargs['severity']} · {kwargs['vuln_class'] or '—'})[/]")
+    console.print(f"  [muted]Bucket:[/] {bucket}")
+    console.print(f"  [muted]Journal row written to "
+                  f"{evidence.SHARED_JOURNAL}[/]")
+
+
+def _handle_search(arg: str, console: Console) -> None:
+    """/search <query>                       — intel mode by default
+    /search --cve <cve-or-tech>            — curated CVE search
+    /search --disclosed <handle>           — disclosed-bugs search
+    /search --subs <domain>                — subdomain discovery
+
+    Friendly wrapper over the searxng tool. Local SearXNG at :8888.
+    """
+    import shlex
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /search <query>  ·  /search --cve <q>  "
+                      "·  /search --disclosed <handle>  ·  /search --subs <domain>[/]")
+        return
+    mode = "intel"
+    if tokens[0].startswith("--"):
+        m = tokens[0][2:]
+        if m in ("intel", "cve", "disclosed", "subs"):
+            mode = m
+            tokens = tokens[1:]
+        else:
+            console.print(f"  [err]Unknown mode --{m}[/]")
+            return
+    if not tokens:
+        console.print("  [err]Missing query after mode flag[/]")
+        return
+    query = " ".join(tokens)
+    try:
+        from argus.tools.searxng import searxng as _searxng
+    except Exception as e:
+        console.print(f"  [err]searxng tool unavailable: {e}[/]")
+        return
+    console.print(f"  [muted]searxng[/] [accent]{mode}[/] [muted]— {query}[/]")
+    try:
+        result = _searxng({"mode": mode, "query": query, "timeout_s": 30})
+        text = getattr(result, "text", str(result))
+        console.print(Padding(text[:4000], (0, 0, 0, 2)))
+    except Exception as e:
+        console.print(f"  [err]search failed: {e}[/]")
 
 
 def _handle_plan(agent: Agent, arg: str, console: Console) -> None:
@@ -2184,7 +2360,45 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
             f"{cmd_dir} · {len(files)} loaded"
             + (": " + ", ".join(p.stem for p in files[:5])) if files else "")
     else:
-        row(WARN, "user commands", f"{cmd_dir} not present")
+        row(WARN, "user commands", f"{cmd_dir} not present "
+            "(run /commands install)")
+
+    # --- Workflows ---
+    wf_dir = Path.home() / ".argus" / "workflows"
+    if wf_dir.exists():
+        files = sorted(wf_dir.glob("*.wf"))
+        row(OK if files else WARN, "workflows",
+            f"{wf_dir} · {len(files)} file(s)"
+            + (": " + ", ".join(p.stem for p in files[:5]) if files else ""))
+    else:
+        row(WARN, "workflows", f"{wf_dir} not present "
+            "(run /workflow install)")
+
+    # --- Labs ---
+    try:
+        from argus import lab as _lab
+        labs = _lab.discover()
+        if labs:
+            launchable = sum(1 for l in labs if _lab.pick_launch(l) is not None)
+            names = ", ".join(l.name for l in labs[:5])
+            row(OK, "labs",
+                f"{len(labs)} discovered · {launchable} launchable · {names}")
+        else:
+            row(WARN, "labs", "no lab directories under ~")
+    except Exception as e:
+        row(WARN, "labs", f"discovery failed: {e}")
+
+    # --- Evidence buckets ---
+    from argus import evidence as _ev
+    if _ev.EVIDENCE_ROOT.exists():
+        handles = [p for p in _ev.EVIDENCE_ROOT.iterdir() if p.is_dir()]
+        buckets = sum(len([b for b in h.iterdir() if b.is_dir()])
+                       for h in handles)
+        row(OK if buckets else WARN, "evidence",
+            f"{_ev.EVIDENCE_ROOT} · {len(handles)} handle(s) · {buckets} bucket(s)")
+    else:
+        row(WARN, "evidence", f"{_ev.EVIDENCE_ROOT} not present "
+            "(run /capture to create first bucket)")
 
     # --- Workflow files ---
     wf_dir = Path.home() / ".argus" / "workflows"
@@ -2403,6 +2617,12 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_cost(agent, console)
     elif cmd == "review":
         _handle_review(agent, arg, ui, console)
+    elif cmd == "hooks":
+        _handle_hooks(arg, console)
+    elif cmd == "capture":
+        _handle_capture(agent, arg, console)
+    elif cmd == "search":
+        _handle_search(arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")

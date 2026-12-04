@@ -42,6 +42,31 @@ from pathlib import Path
 
 SHARED_JOURNAL = Path.home() / ".claude-bug-bounty" / "hunt_journal.jsonl"
 
+# Where user workflows live + starter pack shipped with the wheel.
+WORKFLOWS_DIR = Path.home() / ".argus" / "workflows"
+STARTERS_DIR = Path(__file__).parent / "workflows_starter"
+
+
+def install_starters(target: Path | None = None) -> int:
+    """Copy every .wf in STARTERS_DIR into `target` (default
+    WORKFLOWS_DIR), skipping files that already exist. Returns the
+    number copied. Safe to run repeatedly — never overwrites edits."""
+    target = target or WORKFLOWS_DIR
+    target.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    if not STARTERS_DIR.exists():
+        return 0
+    for src in STARTERS_DIR.glob("*.wf"):
+        dst = target / src.name
+        if dst.exists():
+            continue
+        try:
+            dst.write_text(src.read_text())
+            copied += 1
+        except OSError:
+            continue
+    return copied
+
 
 @dataclass
 class Step:

@@ -389,7 +389,9 @@ def test_mcp_tools_list_shape():
     res = _handle("tools/list", {})
     names = {t["name"] for t in res["tools"]}
     assert names == {"argus_digest", "argus_pick", "argus_retro",
-                     "argus_journal_check"}
+                     "argus_journal_check", "argus_evidence_list",
+                     "argus_scope_diff", "argus_lab_list",
+                     "argus_workflow_list"}
     for t in res["tools"]:
         assert "description" in t and "inputSchema" in t
 
@@ -1362,3 +1364,165 @@ def test_rscan_and_last_bbcli_tools_registered():
     # Schema sanity.
     assert tools["rscan"].parameters["properties"]["args"]["type"] == "array"
     assert tools["bbcli_last_output"].parameters["properties"]["n"]["type"] == "integer"
+
+
+# ---------------------------------------------------------------------------
+# evidence ↔ journal mirror
+# ---------------------------------------------------------------------------
+
+def test_evidence_create_bucket_mirrors_to_journal(tmp_path, monkeypatch):
+    from argus import evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL",
+                        tmp_path / "hunt_journal.jsonl")
+    f = evidence.create_bucket("acme", severity="high", vuln_class="ssti",
+                                title="SSTI in /render")
+    assert f.bucket().exists()
+    # Journal row written.
+    rows = [json.loads(l) for l in evidence.SHARED_JOURNAL.read_text().splitlines()]
+    assert len(rows) == 1
+    r = rows[0]
+    assert r["target"] == "acme"
+    assert r["severity"] == "high"
+    assert r["vuln_class"] == "ssti"
+    assert r["action"] == "finding"
+    assert r["source"] == "argus-evidence"
+    assert r["finding_id"] == f.finding_id
+    assert r["evidence_bucket"] == str(f.bucket())
+
+
+def test_evidence_create_bucket_opt_out_no_journal(tmp_path, monkeypatch):
+    from argus import evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL",
+                        tmp_path / "hunt_journal.jsonl")
+    evidence.create_bucket("acme", title="x", mirror_to_journal=False)
+    assert not evidence.SHARED_JOURNAL.exists()
+
+
+def test_evidence_mirror_survives_missing_journal_dir(tmp_path, monkeypatch):
+    from argus import evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL",
+                        tmp_path / "deep" / "nested" / "path" / "j.jsonl")
+    f = evidence.create_bucket("acme", title="x")
+    assert f.bucket().exists()
+    assert evidence.SHARED_JOURNAL.exists()
+
+
+# ---------------------------------------------------------------------------
+# hooks starter installer
+# ---------------------------------------------------------------------------
+
+def test_hooks_install_starter_copies_when_absent(tmp_path, monkeypatch):
+    from argus import hooks
+    target = tmp_path / "hooks.toml"
+    copied, path = hooks.install_starter(target)
+    assert copied is True
+    assert path == target
+    assert target.exists()
+    assert "[[session_start]]" in target.read_text()
+
+
+def test_hooks_install_starter_refuses_overwrite(tmp_path, monkeypatch):
+    from argus import hooks
+    target = tmp_path / "hooks.toml"
+    target.write_text("my edits")
+    copied, path = hooks.install_starter(target)
+    assert copied is False
+    assert target.read_text() == "my edits"
+
+
+# ---------------------------------------------------------------------------
+# workflow starter installer
+# ---------------------------------------------------------------------------
+
+def test_workflow_install_starters_copies_when_absent(tmp_path, monkeypatch):
+    from argus import workflow
+    n = workflow.install_starters(tmp_path)
+    assert n >= 1
+    # Expect at least the three starters shipped in-tree.
+    names = {p.stem for p in tmp_path.glob("*.wf")}
+    assert {"morning", "retest-cycle", "nightly-sweep"}.issubset(names)
+
+
+def test_workflow_install_starters_skips_existing(tmp_path, monkeypatch):
+    from argus import workflow
+    (tmp_path / "morning.wf").write_text("my morning")
+    workflow.install_starters(tmp_path)
+    assert (tmp_path / "morning.wf").read_text() == "my morning"
+
+
+# ---------------------------------------------------------------------------
+# MCP expansion
+# ---------------------------------------------------------------------------
+
+def test_mcp_evidence_list_empty_without_root(tmp_path, monkeypatch):
+    from argus import evidence
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "empty")
+    res = _handle("tools/call", {"name": "argus_evidence_list",
+                                   "arguments": {}})
+    body = json.loads(res["content"][0]["text"])
+    assert body["buckets"] == []
+
+
+def test_mcp_evidence_list_shows_buckets(tmp_path, monkeypatch):
+    from argus import evidence
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL",
+                        tmp_path / "hunt_journal.jsonl")
+    evidence.create_bucket("acme", severity="high", title="SSTI")
+    res = _handle("tools/call", {"name": "argus_evidence_list",
+                                   "arguments": {"handle": "acme"}})
+    body = json.loads(res["content"][0]["text"])
+    assert body["handle"] == "acme"
+    assert len(body["buckets"]) == 1
+    assert body["buckets"][0]["title"] == "SSTI"
+
+
+def test_mcp_lab_list_shape(tmp_path, monkeypatch):
+    from argus import lab
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    d = tmp_path / "x-lab"
+    d.mkdir()
+    (d / "docker-compose.yml").write_text("")
+    res = _handle("tools/call", {"name": "argus_lab_list",
+                                   "arguments": {}})
+    body = json.loads(res["content"][0]["text"])
+    assert len(body["labs"]) == 1
+    l = body["labs"][0]
+    assert l["name"] == "x-lab"
+    assert l["launchable"] is True
+
+
+def test_mcp_workflow_list_shape(tmp_path, monkeypatch):
+    from argus import workflow
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(workflow, "WORKFLOWS_DIR", tmp_path / "wf")
+    (tmp_path / "wf").mkdir()
+    (tmp_path / "wf" / "alpha.wf").write_text("retro $1\nrscan $1\n")
+    res = _handle("tools/call", {"name": "argus_workflow_list",
+                                   "arguments": {}})
+    body = json.loads(res["content"][0]["text"])
+    names = [w["name"] for w in body["workflows"]]
+    assert "alpha" in names
+
+
+def test_mcp_scope_diff_first_run_returns_empty(tmp_path, monkeypatch):
+    """First call for a handle writes a baseline and returns an empty diff."""
+    from argus import scope_diff
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(scope_diff, "SNAP_ROOT", tmp_path / "snap")
+    # bbcli scope path — emulate with a scope.json under cwd.
+    monkeypatch.setattr(scope_diff, "_live_scope_path",
+                        lambda h: tmp_path / "live.json")
+    (tmp_path / "live.json").write_text(json.dumps(
+        {"in_scope": ["*.acme.com"], "out_of_scope": ["admin.acme.com"]}))
+    res = _handle("tools/call", {"name": "argus_scope_diff",
+                                   "arguments": {"handle": "acme"}})
+    body = json.loads(res["content"][0]["text"])
+    assert body["handle"] == "acme"
+    assert body["added_in"] == [] and body["removed_in"] == []

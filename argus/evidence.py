@@ -78,17 +78,56 @@ class Finding:
         }
 
 
+SHARED_JOURNAL = Path.home() / ".claude-bug-bounty" / "hunt_journal.jsonl"
+
+
+def _mirror_to_journal(f: "Finding", technique: str = "argus:evidence") -> None:
+    """Append one row to the shared v2 journal so the retro and
+    picker see the finding. Mirrors the same schema the /finding
+    slash and /auto pilot use. Best-effort; a missing journal path
+    is silently ignored so evidence capture still succeeds on a
+    machine without the workspace installed."""
+    entry = {
+        "schema_version": 2,
+        "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(f.ts)),
+        "target": f.handle,
+        "action": "finding",
+        "result": "recorded",
+        "technique": technique,
+        "severity": f.severity,
+        "vuln_class": f.vuln_class,
+        "title": f.title,
+        "source": "argus-evidence",
+        "evidence_bucket": str(f.bucket()),
+        "finding_id": f.finding_id,
+    }
+    try:
+        SHARED_JOURNAL.parent.mkdir(parents=True, exist_ok=True)
+        with SHARED_JOURNAL.open("a") as jf:
+            jf.write(json.dumps(entry) + "\n")
+    except OSError:
+        pass
+
+
 def create_bucket(handle: str, finding_id: str | None = None,
                   severity: str = "medium", vuln_class: str = "",
-                  title: str = "", root: Path | None = None) -> Finding:
+                  title: str = "", root: Path | None = None,
+                  mirror_to_journal: bool = True) -> Finding:
     """Make a fresh evidence bucket. Writes an initial meta.json and
-    returns the Finding dataclass so callers can drop more files in."""
+    returns the Finding dataclass so callers can drop more files in.
+
+    When mirror_to_journal=True (default), also appends a `finding`
+    row to the shared v2 journal so the retro and picker see it. This
+    closes the loop between /evidence and /auto report — a bucket
+    created today shows up in tomorrow's /digest."""
     finding_id = finding_id or new_finding_id()
     f = Finding(handle=handle, finding_id=finding_id, severity=severity,
                  vuln_class=vuln_class, title=title)
     b = f.bucket(root)
     b.mkdir(parents=True, exist_ok=True)
     (b / "meta.json").write_text(json.dumps(f.meta(), indent=2))
+    if mirror_to_journal:
+        _mirror_to_journal(f)
     return f
 
 

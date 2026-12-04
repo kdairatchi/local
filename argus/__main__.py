@@ -48,7 +48,7 @@ COMMANDS = {
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
-    "recon": "summarize a target's recon/ folder: /recon <handle> [--dupcheck]  — classifier hits sort to the top; --dupcheck flags classes that already have reports",
+    "recon": "summarize a target's recon/ folder: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  — classifier hits sort to the top; --dupcheck flags classes with reports; snapshot/diff surfaces new attack surface since last crawl",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
     "workflow": "run a workflow file: /workflow <path> [--continue-on-error]  — one step per line (bbcli/rscan/retro/report)",
     "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
@@ -1664,19 +1664,20 @@ def _handle_cvss(arg: str, console: Console) -> None:
 
 
 def _handle_recon(arg: str, console: Console) -> None:
-    """/recon <handle> [--dupcheck]  — summarize a target's recon/ folder.
+    """/recon <handle> [--dupcheck]           — summarize recon/
+    /recon snapshot <handle>                  — freeze current state
+    /recon diff <handle>                      — show new/removed vs last snapshot
 
-    Reads ~/claude-bug-bounty/targets/<handle>/recon/, classifies each
-    file by name + size, and prints a table sorted so the priority-0
-    classifier hits (gf-rce, gf-xss, reflections, cdc-hits) surface
-    at the top. Pure read-only — never mutates a file.
+    Priority-0 classifier hits (gf-rce, gf-xss, reflections, cdc-hits)
+    sort to the top. --dupcheck cross-references gf-* with the reports
+    DB so you skip classes that already have a public report.
 
-    With --dupcheck: cross-references priority-0 gf-* hits against
-    ~/claude-bug-bounty/tools/reports_db.py so you never spend time
-    on a vuln class that already has a public report on this program.
+    The snapshot/diff pair supports iterative hunting: snapshot once,
+    re-run url_harvest/katana, then diff to see only the new attack
+    surface — never re-triage URLs you already looked at.
     """
     import shlex
-    from argus import recon_summary
+    from argus import recon_summary, recon_diff as recon_diff_mod
 
     try:
         tokens = shlex.split(arg) if arg else []
@@ -1684,8 +1685,64 @@ def _handle_recon(arg: str, console: Console) -> None:
         console.print(f"  [err]Bad args: {e}[/]")
         return
     if not tokens:
-        console.print("  [err]Usage: /recon <handle> [--dupcheck][/]")
+        console.print("  [err]Usage: /recon <handle> [--dupcheck]  ·  "
+                       "/recon snapshot <handle>  ·  /recon diff <handle>[/]")
         return
+
+    # Subcommand dispatch for snapshot/diff.
+    if tokens[0] in ("snapshot", "diff"):
+        sub = tokens[0]
+        if len(tokens) < 2:
+            console.print(f"  [err]Usage: /recon {sub} <handle>[/]")
+            return
+        sub_handle = tokens[1].strip().lower()
+        if sub == "snapshot":
+            try:
+                out = recon_diff_mod.snapshot(sub_handle)
+            except FileNotFoundError as e:
+                console.print(f"  [err]{e}[/]")
+                return
+            n_files = len([p for p in out.iterdir() if p.is_file()])
+            console.print(f"  [ok]Snapshot[/] [accent]{sub_handle}[/] "
+                          f"[muted]→ {out} ({n_files} files)[/]")
+            return
+        # sub == "diff"
+        d = recon_diff_mod.diff(sub_handle)
+        if d is None:
+            console.print(f"  [err]No snapshot yet for {sub_handle}.[/] "
+                          f"[muted]Run [accent]/recon snapshot "
+                          f"{sub_handle}[/] [muted]first.[/]")
+            return
+        if d.empty():
+            console.print(f"  [ok]No change[/] [muted]since snapshot "
+                           f"{d.baseline_ts}[/]")
+            return
+        console.print(f"  [accent]Recon diff[/] [muted]— baseline "
+                       f"{d.baseline_ts} → now · +{d.total_added()} / "
+                       f"-{d.total_removed()} lines across "
+                       f"{len(d.file_diffs)} file(s)[/]")
+        if d.new_files:
+            console.print(f"  [ok]New files:[/] "
+                           + ", ".join(d.new_files[:8])
+                           + (f" (+{len(d.new_files) - 8})"
+                              if len(d.new_files) > 8 else ""))
+        if d.removed_files:
+            console.print(f"  [err]Removed files:[/] "
+                           + ", ".join(d.removed_files[:8]))
+        for fd in sorted(d.file_diffs, key=lambda x: -len(x.added)):
+            console.print(f"    [accent]{fd.name}[/] [muted]({fd.category})"
+                           f" +{len(fd.added)} -{len(fd.removed)}[/]")
+            for line in fd.added[:5]:
+                short = line[:140]
+                console.print(f"      [ok]+[/] [muted]{short}[/]")
+            if len(fd.added) > 5:
+                console.print(f"      [muted]… and {len(fd.added) - 5} "
+                              "more added[/]")
+            for line in fd.removed[:3]:
+                short = line[:140]
+                console.print(f"      [err]-[/] [muted]{short}[/]")
+        return
+
     handle = tokens[0].strip().lower()
     dup_mode = "--dupcheck" in tokens[1:]
 

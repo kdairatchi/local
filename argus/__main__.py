@@ -51,6 +51,7 @@ COMMANDS = {
     "phases": "hunt phase catalog: /phases  ·  /phases <name>  ·  /phases --category <cat>  — recon / audit / exploit / finalize with impact-floor + auth signaling",
     "oob": "out-of-band channel for blind SSRF/RCE/XSS: /oob start [--count N]  ·  /oob status  ·  /oob hits [sid]  ·  /oob stop <sid>  — wraps interactsh-client, hits stored at ~/.argus/oob/<sid>/",
     "fzf": "interactive picker (requires fzf): /fzf target | prompt | phase  — pipes the matching list through fzf and runs the deep view on the selection",
+    "rce": "classify gf-rce URLs by sub-class: /rce classify <handle> [--probes]  ·  /rce probe <url>  — cgi-cmd-inj / server-eval / command-injection / deserialization / template-inject / ssrf-adjacent, probes substitute a live /oob payload",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -120,7 +121,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
-      "capture", "import", "search", "smart", "phases", "oob"],
+      "capture", "import", "search", "smart", "phases", "oob", "rce"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -1666,6 +1667,106 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_rce(arg: str, console: Console) -> None:
+    """/rce classify <handle> [--probes]  — label each gf-rce.txt URL by
+                                              sub-class (cgi-cmd-inj,
+                                              server-eval, deserialization,
+                                              template-inject, ssrf-adjacent).
+    /rce probe <url>                      — classify one URL + render a probe
+
+    Uses deterministic pattern matching — no generic "looks like RCE"
+    output. --probes substitutes the first live /oob URL into the
+    rendered probe strings.
+    """
+    import shlex
+    from argus import rce_classify
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /rce classify <handle> [--probes]  ·  "
+                       "/rce probe <url>[/]")
+        return
+
+    sub = tokens[0]
+
+    # Resolve a live OOB payload URL for probe substitution.
+    def _live_oob() -> str | None:
+        try:
+            from argus import oob
+            for s in oob.status():
+                if s.alive:
+                    return s.url
+        except Exception:
+            return None
+        return None
+
+    if sub == "probe":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /rce probe <url>[/]")
+            return
+        c = rce_classify.classify_one(tokens[1])
+        oob_url = _live_oob()
+        console.print(f"  [accent]{c.sub_class}[/] "
+                       f"[muted](matched: {c.reason!r})[/]")
+        console.print(f"  [muted]URL:[/] {c.url}")
+        rendered = c.rendered_probe(oob_url)
+        if oob_url is None and "<OOB-URL-UNSET>" in rendered:
+            console.print("  [err]No live OOB session[/] "
+                           "[muted]— start one with [accent]/oob start[/] "
+                           "[muted]before running this probe.[/]")
+        console.print(f"  [muted]Probe:[/]")
+        for line in rendered.splitlines():
+            console.print(f"    [accent]{line}[/]")
+        return
+
+    if sub == "classify":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /rce classify <handle> [--probes][/]")
+            return
+        handle = tokens[1].strip().lower()
+        with_probes = "--probes" in tokens[2:]
+        rows = rce_classify.classify_handle(handle)
+        if not rows:
+            console.print(f"  [muted]No gf-rce.txt entries for {handle} "
+                           f"(or recon folder missing).[/]")
+            return
+        counts: dict[str, int] = {}
+        for c in rows:
+            counts[c.sub_class] = counts.get(c.sub_class, 0) + 1
+        bits = ", ".join(f"{k}:{v}" for k, v in
+                          sorted(counts.items(), key=lambda kv: -kv[1]))
+        console.print(f"  [ok]Classified[/] [accent]{len(rows)}[/] "
+                       f"[muted]URLs from targets/{handle}/recon/gf-rce.txt "
+                       f"· {bits}[/]")
+        t = Table(box=None, padding=(0, 1), expand=False)
+        t.add_column("sub-class", style="accent", max_width=18)
+        t.add_column("match", style="muted", max_width=16, overflow="ellipsis")
+        t.add_column("url", style="muted", max_width=72, overflow="ellipsis")
+        for c in rows:
+            t.add_row(c.sub_class, c.reason, c.url)
+        console.print(Padding(t, (0, 0, 0, 2)))
+        if with_probes:
+            oob_url = _live_oob()
+            if oob_url is None:
+                console.print("  [err]No live OOB — probes will show "
+                               "<OOB-URL-UNSET>.[/] "
+                               "[muted]Fix: [accent]/oob start[/][/]")
+            console.print(f"  [muted]Probes "
+                           + (f"(OOB={oob_url}):" if oob_url else "(no OOB):"))
+            for c in rows:
+                console.print(f"    [accent]{c.sub_class}[/] "
+                               f"[muted]({c.url[:50]}…)[/]")
+                for line in c.rendered_probe(oob_url).splitlines():
+                    console.print(f"      [accent]$[/] {line}")
+        return
+
+    console.print(f"  [err]Unknown /rce subcommand: {sub}[/]")
 
 
 def _handle_fzf(arg: str, agent: "Agent", console: Console) -> None:
@@ -3671,6 +3772,29 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
     row(OK if rscan_path else WARN, "rscan",
         rscan_path or "not found (RSCAN_BIN / PATH / fallback all empty)")
 
+    # Interactsh client — needed for /oob + chain plan OOB channel.
+    interactsh_path = shutil.which("interactsh-client")
+    row(OK if interactsh_path else WARN, "interactsh",
+        interactsh_path or
+        "not found — /oob is unavailable; chain plan will warn on blind hops. "
+        "Install: `go install github.com/projectdiscovery/interactsh/"
+        "cmd/interactsh-client@latest`")
+
+    # fzf — optional, only /fzf needs it.
+    fzf_path = shutil.which("fzf")
+    row(OK if fzf_path else WARN, "fzf",
+        fzf_path or
+        "not found — /fzf is unavailable. Install: `apt install fzf` "
+        "or `brew install fzf`")
+
+    # ego-browser (used by the ego_browser tool).
+    ego_path = (os.environ.get("EGO_BROWSER_BIN", "").strip()
+                or shutil.which("ego-browser"))
+    row(OK if ego_path else WARN, "ego-browser",
+        ego_path or
+        "not found — the ego_browser AI-tool will error. "
+        "Install ego-lite from github.com/citrolabs/ego-lite")
+
     # --- Shared journal ---
     if SHARED_JOURNAL.exists():
         from argus.journal_gc import check as _j_check
@@ -3776,6 +3900,28 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
     else:
         row(WARN, "evidence", f"{_ev.EVIDENCE_ROOT} not present "
             "(run /capture to create first bucket)")
+
+    # --- OOB sessions (interactsh) ---
+    try:
+        from argus import oob as _oob
+        sessions = _oob.status()
+        alive = [s for s in sessions if s.alive]
+        hits = sum(s.hit_count for s in sessions)
+        if alive:
+            urls = ", ".join(s.url for s in alive[:3])
+            tail = f" +{len(alive) - 3}" if len(alive) > 3 else ""
+            row(OK, "oob sessions",
+                f"{len(alive)} alive{tail} · {hits} hit(s) total · "
+                f"{urls}")
+        elif sessions:
+            row(WARN, "oob sessions",
+                f"{len(sessions)} session(s) on disk, none alive "
+                f"({hits} total hit(s) preserved)")
+        else:
+            row(WARN, "oob sessions",
+                "no sessions — /oob start before blind primitives")
+    except Exception as e:
+        row(WARN, "oob sessions", f"{type(e).__name__}: {str(e)[:60]}")
 
     # --- Workflow files ---
     wf_dir = Path.home() / ".argus" / "workflows"
@@ -3994,6 +4140,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_oob(arg, console)
     elif cmd == "fzf":
         _handle_fzf(arg, agent, console)
+    elif cmd == "rce":
+        _handle_rce(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

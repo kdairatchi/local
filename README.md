@@ -128,6 +128,8 @@ Grouped in `/help`. The highlights:
 - `/chain plan <handle> --from <vuln_class>` — chain planner. Gathers prior journal findings, prior public reports, recon pivot candidates, and any live `/oob` URLs, then hands a structured prompt to the model. Every hop must cite a specific input. Not a generic ladder.
 - `/oob start [--count N]` · `/oob status` · `/oob hits [sid]` · `/oob stop <sid>` — wraps `interactsh-client`. Each session gets a payload URL stored at `~/.argus/oob/<sid>/`. Chain plan pulls live URLs automatically.
 - `/fzf target | prompt | phase` — pipe the matching list through fzf for interactive narrowing; runs the deep view on your selection
+- `/rce classify <handle> [--probes]` — label each `gf-rce.txt` URL by sub-class (`cgi-cmd-inj`, `server-eval`, `command-injection`, `deserialization`, `template-inject`, `ssrf-adjacent`, `unknown`). `--probes` substitutes a live `/oob` payload into each rendered probe string
+- `/rce probe <url>` — classify one URL + render a specific probe (not a generic payload)
 - `/smart <handle> [--run]` — router picks phase + runtime from retro state
 - `/cvss <vector>` — pure-Python CVSS 3.1 Base
 - `/scope diff <handle>` — live vs. last snapshot

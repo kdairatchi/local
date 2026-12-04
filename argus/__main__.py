@@ -47,6 +47,7 @@ COMMANDS = {
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
+    "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
     "workflow": "run a workflow file: /workflow <path> [--continue-on-error]  — one step per line (bbcli/rscan/retro/report)",
     "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
@@ -113,7 +114,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["export", "share", "evidence"],
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · hunt cycle",
-     ["intel", "scope", "dedup", "chain", "replay", "retest", "cvss",
+     ["intel", "scope", "csv", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
@@ -1661,6 +1662,116 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
 
 
+def _handle_csv(arg: str, console: Console) -> None:
+    """/csv <path> [--handle <h>] [--kind scope|programs] [--dry-run]
+
+    Parse a CSV export from a bug bounty platform and merge it into
+    the matching target's scaffold. Handle + kind are auto-detected
+    from the filename (HackerOne's `scopes_for_<handle>_at_<ts>.csv`
+    is the primary shape). Column names are normalized via aliases
+    so Bugcrowd / Intigriti exports work too.
+
+    Writes:
+      targets/<handle>/SCOPE.md          merged, preserving human sections
+      targets/<handle>/scope/scope.json  machine-readable dump
+    """
+    import shlex
+    from argus import csv_import
+    from argus import targets as targets_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /csv <path> [--handle <h>] "
+                      "[--kind scope|programs] [--dry-run][/]")
+        return
+
+    raw_path = tokens[0]
+    handle_override = ""
+    kind_override = ""
+    dry_run = False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--handle" and i + 1 < len(tokens):
+            handle_override = tokens[i + 1]; i += 2; continue
+        if t == "--kind" and i + 1 < len(tokens):
+            kind_override = tokens[i + 1]; i += 2; continue
+        if t == "--dry-run":
+            dry_run = True; i += 1; continue
+        console.print(f"  [err]Unknown /csv arg: {t}[/]")
+        return
+
+    path = Path(raw_path).expanduser().resolve()
+    if not path.exists():
+        console.print(f"  [err]Not found: {path}[/]")
+        return
+    if not path.is_file():
+        console.print(f"  [err]Not a file: {path}[/]")
+        return
+
+    kind = kind_override or csv_import.detect_kind(path)
+    if kind == "programs":
+        console.print(f"  [muted]/csv {path.name} — kind=programs. "
+                      "Programs CSV import is a bbcli concern; this "
+                      "command currently only handles scope exports.[/]")
+        return
+    if kind not in ("scope", "unknown"):
+        console.print(f"  [err]Unknown --kind {kind!r}[/]")
+        return
+
+    detected = csv_import.detect_handle(path)
+    handle = handle_override or detected
+    if not handle:
+        console.print(f"  [err]Could not detect handle from filename "
+                      f"{path.name!r}. Pass --handle <h>.[/]")
+        return
+
+    try:
+        imp = csv_import.parse_scope_csv(path, handle=handle)
+    except Exception as e:
+        console.print(f"  [err]Parse failed: {type(e).__name__}: {e}[/]")
+        return
+
+    # Summary line first — operator sees the shape before anything writes.
+    detected_bit = (f" (detected: {detected})" if detected
+                    and detected != handle else "")
+    console.print(f"  [ok]Parsed[/] [accent]{path.name}[/] "
+                  f"[muted]→ handle=[/][accent]{handle}[/]"
+                  f"[muted]{detected_bit} · {imp.summary}[/]")
+
+    # Preview: first 5 in-scope + 3 out-of-scope.
+    if imp.in_scope:
+        console.print("  [muted]In-scope sample:[/]")
+        for e in imp.in_scope[:5]:
+            tag = f" [{e.asset_type}]" if e.asset_type else ""
+            bounty = "" if e.bounty else " [vdp-only]"
+            console.print(f"    [accent]{e.identifier}[/][muted]{tag}{bounty}[/]")
+        if len(imp.in_scope) > 5:
+            console.print(f"    [muted]…and {len(imp.in_scope) - 5} more[/]")
+    if imp.out_of_scope:
+        console.print("  [muted]Out-of-scope sample:[/]")
+        for e in imp.out_of_scope[:3]:
+            console.print(f"    [err]{e.identifier}[/]")
+        if len(imp.out_of_scope) > 3:
+            console.print(f"    [muted]…and {len(imp.out_of_scope) - 3} more[/]")
+
+    if dry_run:
+        console.print("  [muted]--dry-run: no files written.[/]")
+        return
+
+    scope_md, created = csv_import.write_scope_md(imp, targets_mod.TARGETS_ROOT)
+    scope_json = csv_import.write_scope_json(imp, targets_mod.TARGETS_ROOT)
+    verb = "Created" if created else "Merged"
+    console.print(f"  [ok]{verb}[/] [accent]{scope_md}[/]")
+    console.print(f"  [ok]Wrote[/]   [accent]{scope_json}[/]")
+    console.print(f"  [muted]Next: [accent]/scope snapshot {handle}[/] "
+                   "[muted]to lock a baseline for diffing.[/]")
+
+
 def _handle_scope(arg: str, console: Console) -> None:
     """/scope <handle>              — print live scope via bbcli
     /scope diff <handle>           — diff live scope against last snapshot
@@ -3136,6 +3247,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_cvss(arg, console)
     elif cmd == "scope":
         _handle_scope(arg, console)
+    elif cmd == "csv":
+        _handle_csv(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd in ("dedup", "chain", "replay", "retest"):

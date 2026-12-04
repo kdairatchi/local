@@ -174,3 +174,80 @@ def test_dupcheck_ignores_unknown_vuln_class(fake_target: Path,
     ])
     s = recon_summary.summarize("essity")
     assert recon_summary.dupcheck(s) == []
+
+
+# -- Pivot tests -----------------------------------------------------------
+
+
+def test_pivot_surfaces_classes_without_prior_reports(
+    fake_target: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """XSS has a prior report → suppress. RCE and SAP signals don't → surface."""
+    _stub_reports(monkeypatch, [
+        {"id": 1, "vuln_class": "xss", "url": "hackerone.com/reports/1",
+         "title": "Stored XSS"},
+    ])
+    s = recon_summary.summarize("essity")
+    cands = recon_summary.pivot(s)
+    classes = {c.vuln_class for c in cands}
+    # XSS had hits (gf-xss.txt) but is reported → excluded.
+    assert "xss" not in classes
+    # RCE has 1 hit with no prior → included.
+    assert "rce" in classes
+    # CDC-hits and sap_commerce signals surface.
+    assert "info-disclosure-cdc" in classes
+    assert "cms-sap-commerce" in classes
+    assert "reflection-injection" in classes
+
+
+def test_pivot_empty_when_everything_reported(
+    fake_target: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_reports(monkeypatch, [
+        {"id": 1, "vuln_class": "xss", "url": "x", "title": "y"},
+        {"id": 2, "vuln_class": "rce", "url": "x", "title": "y"},
+        {"id": 3, "vuln_class": "info-disclosure-cdc", "url": "x",
+         "title": "y"},
+        {"id": 4, "vuln_class": "cms-sap-commerce", "url": "x",
+         "title": "y"},
+        {"id": 5, "vuln_class": "reflection-injection", "url": "x",
+         "title": "y"},
+    ])
+    s = recon_summary.summarize("essity")
+    assert recon_summary.pivot(s) == []
+
+
+def test_pivot_sorted_by_hit_count_desc(
+    fake_target: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # No prior reports — every signal surfaces, sorted by hits.
+    _stub_reports(monkeypatch, [])
+    s = recon_summary.summarize("essity")
+    cands = recon_summary.pivot(s)
+    hits = [c.hits_in_file for c in cands]
+    assert hits == sorted(hits, reverse=True)
+    # cdc-hits.txt has 100 lines in the fixture — top of the list.
+    assert cands[0].source_file == "cdc-hits.txt"
+
+
+def test_pivot_does_not_double_emit_same_class(
+    fake_target: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_reports(monkeypatch, [])
+    s = recon_summary.summarize("essity")
+    cands = recon_summary.pivot(s)
+    classes = [c.vuln_class for c in cands]
+    assert len(classes) == len(set(classes))
+
+
+def test_pivot_skips_empty_signal_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(recon_summary, "TARGETS_ROOT", tmp_path / "targets")
+    recon = tmp_path / "targets" / "foo" / "recon"
+    recon.mkdir(parents=True)
+    (recon / "gf-rce.txt").write_text("")  # 0 lines
+    (recon / "sap_commerce_backends.txt").write_text("")  # 0 lines
+    _stub_reports(monkeypatch, [])
+    s = recon_summary.summarize("foo")
+    assert recon_summary.pivot(s) == []

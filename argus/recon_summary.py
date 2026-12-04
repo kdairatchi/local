@@ -178,6 +178,15 @@ def _query_reports_db(handle: str, timeout_s: float = 15.0) -> list[dict]:
     return data if isinstance(data, list) else []
 
 
+def _priors_by_vc(priors: list[dict]) -> dict[str, list[dict]]:
+    by_vc: dict[str, list[dict]] = {}
+    for r in priors:
+        vc = (r.get("vuln_class") or "").strip().lower()
+        if vc:
+            by_vc.setdefault(vc, []).append(r)
+    return by_vc
+
+
 def dupcheck(summary: ReconSummary) -> list[DupHit]:
     """For each priority-0 classifier file with hits, check whether the
     reports DB has a past finding of that vuln_class on this target.
@@ -188,12 +197,7 @@ def dupcheck(summary: ReconSummary) -> list[DupHit]:
     priors = _query_reports_db(summary.handle)
     if not priors:
         return []
-    # Group priors by normalized vuln_class so we can look up fast.
-    by_vc: dict[str, list[dict]] = {}
-    for r in priors:
-        vc = (r.get("vuln_class") or "").strip().lower()
-        if vc:
-            by_vc.setdefault(vc, []).append(r)
+    by_vc = _priors_by_vc(priors)
     hits: list[DupHit] = []
     for f in summary.files:
         if f.priority != 0 or f.lines <= 0:
@@ -205,6 +209,77 @@ def dupcheck(summary: ReconSummary) -> list[DupHit]:
             hits.append(DupHit(file=f.name, vuln_class=vc,
                                priors=by_vc[vc], hits_in_file=f.lines))
     return hits
+
+
+@dataclass
+class PivotCandidate:
+    """A vuln class with live recon signal and no prior report on this
+    program. The operator's "hunt this next" queue."""
+    vuln_class: str
+    source_file: str            # "gf-rce.txt", "cdc-hits.txt", etc.
+    hits_in_file: int
+    reason: str                 # short "why" — "gf-* classifier with N hits"
+
+
+# File patterns that signal a specific vuln class even when there's no
+# gf-* classifier for it. Maps file-name substring → (vuln_class, reason
+# template). When the matched file is non-empty we get a pivot candidate.
+_SIGNAL_TO_VC: list[tuple[str, str, str]] = [
+    ("sap_commerce_backends", "cms-sap-commerce",
+     "SAP Commerce backend surface — rare in H1 reports, high-value"),
+    ("cdc-hits", "info-disclosure-cdc",
+     "CDC traffic detected — check for leaking sensitive fields"),
+    ("cgi-reflections", "reflection-injection",
+     "CGI reflections — primary surface for injection + XSS variants"),
+    ("nuclei", "cve-match",
+     "nuclei findings — verify PoC before trusting severity"),
+]
+
+
+def pivot(summary: ReconSummary) -> list[PivotCandidate]:
+    """Return ranked 'hunt these next' candidates on this target.
+
+    A candidate is a vuln class that has:
+      (a) live signal in recon/ (non-empty classifier file OR a
+          specific-signal file like sap_commerce_backends), AND
+      (b) NO prior public report on this program (from reports DB).
+
+    Ranked by hit count desc, so the strongest signal is first.
+    """
+    priors = _query_reports_db(summary.handle)
+    reported_classes = set(_priors_by_vc(priors).keys())
+
+    out: list[PivotCandidate] = []
+    files_by_name = {f.name: f for f in summary.files}
+
+    # Classifier gf-* files: priority-0 files that map to a known VC.
+    for fname, vc in _CLASSIFIER_TO_VC.items():
+        f = files_by_name.get(fname)
+        if f is None or f.lines <= 0:
+            continue
+        if vc in reported_classes:
+            continue
+        out.append(PivotCandidate(
+            vuln_class=vc, source_file=fname, hits_in_file=f.lines,
+            reason=f"classifier with {f.lines} live hits · no prior report",
+        ))
+
+    # Specific signals (sap_commerce, cdc-hits, reflections, nuclei) —
+    # match on substring so sap_commerce_backends.txt counts even if the
+    # exact name varies between recon toolchains.
+    for substr, vc, reason in _SIGNAL_TO_VC:
+        for name, f in files_by_name.items():
+            if substr in name.lower() and f.lines > 0 and vc not in reported_classes:
+                # Don't double-emit the same vuln_class.
+                if any(c.vuln_class == vc for c in out):
+                    continue
+                out.append(PivotCandidate(
+                    vuln_class=vc, source_file=name, hits_in_file=f.lines,
+                    reason=f"{reason} ({f.lines} lines)",
+                ))
+
+    out.sort(key=lambda c: c.hits_in_file, reverse=True)
+    return out
 
 
 def summarize(handle: str) -> ReconSummary:

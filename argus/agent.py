@@ -358,6 +358,15 @@ class Agent:
         self.ui.notice(f"Compacted: {before:,} -> ~{self.conv.tokens:,} tokens")
 
     def _ensure_budget(self) -> None:
+        # Before the first model response there is no conversation history to
+        # summarize. Compacting here only asks the same undersized model to
+        # process an already-too-large immutable system prompt.
+        if self.conv.server_tokens == 0 and self.conv.tokens > self.cfg.hard_limit:
+            raise RuntimeError(
+                f"initial prompt is ~{self.conv.tokens:,} tokens, above hard_limit "
+                f"{self.cfg.hard_limit:,}. The loaded model's context window is too "
+                f"small for sift's system prompt and tool schemas. Raise Context Length "
+                f"in LM Studio or use a model instance with a larger loaded context.")
         # Only compact if the context grew meaningfully since the last compaction;
         # if the summary itself is over the soft limit, compacting again would loop.
         grown = self.conv.tokens - self.conv.base_tokens

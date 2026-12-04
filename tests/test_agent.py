@@ -201,6 +201,14 @@ def test_no_compaction_loop_right_after_compacting(make_agent):
     assert client.sent[3][-1]["content"] == "three"
 
 
+def test_initial_prompt_over_hard_limit_fails_without_model_call(make_agent):
+    import pytest
+    agent, client = make_agent([reply("should not run")], soft_limit=1, hard_limit=1)
+    with pytest.raises(RuntimeError, match="initial prompt"):
+        agent.run_turn("go")
+    assert client.sent == []
+
+
 def test_bash_guard_allows_non_python_scripts():
     from argus.tools.shell import looks_like_file_edit
     node = "ego-browser nodejs <<'EOF'\nconst fs = await import('node:fs');\nstream.write('x')\nEOF"

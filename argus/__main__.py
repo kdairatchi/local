@@ -48,7 +48,7 @@ COMMANDS = {
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
-    "recon": "summarize a target's recon/ folder: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  — classifier hits sort to the top; --dupcheck flags classes with reports; snapshot/diff surfaces new attack surface since last crawl",
+    "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
     "workflow": "run a workflow file: /workflow <path> [--continue-on-error]  — one step per line (bbcli/rscan/retro/report)",
     "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
@@ -1689,7 +1689,42 @@ def _handle_recon(arg: str, console: Console) -> None:
                        "/recon snapshot <handle>  ·  /recon diff <handle>[/]")
         return
 
-    # Subcommand dispatch for snapshot/diff.
+    # Subcommand dispatch for snapshot/diff/pivot.
+    if tokens[0] == "pivot":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /recon pivot <handle>[/]")
+            return
+        sub_handle = tokens[1].strip().lower()
+        s = recon_summary.summarize(sub_handle)
+        if s.missing:
+            console.print(f"  [err]No recon folder: {s.recon_dir}[/]")
+            return
+        candidates = recon_summary.pivot(s)
+        if not candidates:
+            console.print(f"  [muted]No pivot candidates: every "
+                           "priority-0 class with signal already has a "
+                           "prior report, or there are no live signals "
+                           "in recon/.[/]")
+            return
+        console.print(f"  [ok]Hunt these next[/] [muted]— "
+                       f"{len(candidates)} vuln class(es) with signal "
+                       "AND no prior report on this program:[/]")
+        t = Table(box=None, padding=(0, 1), expand=False)
+        t.add_column("rank", style="muted", justify="right", width=4)
+        t.add_column("vuln class", style="accent", max_width=22,
+                      overflow="ellipsis")
+        t.add_column("signal", style="muted", max_width=24,
+                      overflow="ellipsis")
+        t.add_column("hits", style="muted", justify="right", width=6)
+        t.add_column("why", style="muted", max_width=48, overflow="ellipsis")
+        for i, c in enumerate(candidates, start=1):
+            t.add_row(f"#{i}", c.vuln_class, c.source_file,
+                      f"{c.hits_in_file:,}", c.reason)
+        console.print(Padding(t, (0, 0, 0, 2)))
+        console.print("  [muted]User rule: dupcheck tells you what's "
+                       "closed; pivot tells you what's still open.[/]")
+        return
+
     if tokens[0] in ("snapshot", "diff"):
         sub = tokens[0]
         if len(tokens) < 2:
@@ -3553,7 +3588,7 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
     return True
 
 
-def run_turn(agent: Agent, text: str, ui: TerminalUI, console: Console) -> None:
+def run_turn(agent: Agent, text: str, ui: TerminalUI, console: Console) -> bool:
     ui.turn_begin()
     interrupted = False
     # Expand @file / @folder references in the user's text before sending.
@@ -3576,18 +3611,24 @@ def run_turn(agent: Agent, text: str, ui: TerminalUI, console: Console) -> None:
         agent.conv.repair_after_interrupt()
         console.print("  [warn]Interrupted — go ahead, type your next message.[/]")
         interrupted = True
+        succeeded = False
     except ServerError as e:
         ui.clear_status()
         agent.conv.repair_after_interrupt()
         console.print(f"  [err]Server error: {e}[/]")
+        succeeded = False
     except RuntimeError as e:
         ui.clear_status()
         console.print(f"  [err]{e}[/]")
+        succeeded = False
+    else:
+        succeeded = True
     agent.save()  # cheap JSON write; always do it
     # KV save is multi-GB and slow, so never block the prompt on it. Skip it
     # entirely after an interrupt (the turn is incomplete anyway).
     saving = agent.save_kv_async() if not interrupted else False
     ui.turn_end(agent.conv.tokens, agent.cfg.soft_limit, saving)
+    return succeeded
 
 
 def main() -> None:
@@ -3775,9 +3816,11 @@ def main() -> None:
     if args.prompt:
         if sid:
             agent.resume(sid)
-        run_turn(agent, args.prompt, ui, console)
+        succeeded = run_turn(agent, args.prompt, ui, console)
         agent.flush_kv()  # finish the background save before the process exits
         console.print(f"  [muted]session {agent.session_id} · continue with: argus -r {agent.session_id}[/]")
+        if not succeeded:
+            sys.exit(1)
         return
 
     if args.auto:

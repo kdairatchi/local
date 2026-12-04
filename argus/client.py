@@ -155,7 +155,7 @@ class LMStudioClient:
     in without any awareness. LM Studio does not expose llama-server's
     /tokenize, /props, or /slots endpoints, so those methods degrade:
       count_tokens  → chars/4 estimate (good enough for the soft-limit check)
-      props         → minimal defaults so main() does not crash
+      props         → loaded model metadata from LM Studio's native API
       slot_save/restore → no-op (-1 / 0) so Agent skips KV caching
 
     Reasoning extraction: Qwen3 variants loaded in LM Studio emit
@@ -182,9 +182,24 @@ class LMStudioClient:
             return False
 
     def list_models(self) -> list[str]:
+        records = self._model_records()
+        if records:
+            chat = [m for m in records if m.get("type") != "embeddings" and m.get("id")]
+            chat.sort(key=lambda m: m.get("state") != "loaded")
+            return [m["id"] for m in chat]
         try:
             r = self.http.get(f"{self.base_url}/models", headers=self._headers())
             return [m.get("id", "") for m in r.json().get("data", []) if m.get("id")]
+        except (httpx.HTTPError, ValueError):
+            return []
+
+    def _model_records(self) -> list[dict]:
+        """Return LM Studio runtime metadata, including loaded context size."""
+        server_root = self.base_url.removesuffix("/v1")
+        try:
+            r = self.http.get(f"{server_root}/api/v0/models", headers=self._headers())
+            r.raise_for_status()
+            return [m for m in r.json().get("data", []) if isinstance(m, dict)]
         except (httpx.HTTPError, ValueError):
             return []
 
@@ -203,9 +218,14 @@ class LMStudioClient:
         return self.model
 
     def props(self) -> dict:
-        # LM Studio has no /props. Return conservative defaults so main()'s
-        # n_ctx check does not shrink the budget to zero.
-        return {"default_generation_settings": {"n_ctx": 32_000}}
+        model = self._pick_model()
+        records = self._model_records()
+        record = next((m for m in records if m.get("id") == model), {})
+        n_ctx = int(record.get("loaded_context_length") or 0)
+        return {
+            "model_path": model,
+            "default_generation_settings": {"n_ctx": n_ctx},
+        }
 
     def count_tokens(self, text: str) -> int:
         # chars/4 is the standard GPT-ish estimate; precise enough for the

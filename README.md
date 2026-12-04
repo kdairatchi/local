@@ -124,6 +124,7 @@ Grouped in `/help`. The highlights:
 - `/recon <handle> [--dupcheck]` — summarize a target's `recon/` folder; classifier hits sort to the top. `--dupcheck` cross-references priority-0 gf-* classes against bbcli's reports DB so you don't waste time on a vuln class that already has a public report on this program
 - `/recon snapshot <handle>` — freeze current recon state to `~/.argus/recon-snapshots/<handle>/<epoch>/`
 - `/recon diff <handle>` — show added / removed lines in priority-0 + 1 files since the last snapshot (raw crawl dumps like `all.txt` are excluded — too noisy); order-insensitive so a re-sort between crawls doesn't show as change
+- `/recon pivot <handle>` — ranked "hunt these next" queue: vuln classes with live recon signal AND no prior public report on this program; sorted by hit count desc
 - `/smart <handle> [--run]` — router picks phase + runtime from retro state
 - `/cvss <vector>` — pure-Python CVSS 3.1 Base
 - `/scope diff <handle>` — live vs. last snapshot

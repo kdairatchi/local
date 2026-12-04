@@ -1,0 +1,226 @@
+"""Tests for findings_reader — parses tool outputs that /run writes.
+
+The handler (_handle_findings in __main__) is Rich-heavy; what we
+test here is the pure parser + the walker in findings_reader.py.
+Six parsers (nuclei/dalfox/ffuf/sqlmap/commix/semgrep) × a top-
+level read() = small surface, high value.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from argus import findings_reader as fr
+
+
+@pytest.fixture
+def tree(tmp_path: Path,
+          monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "targets"
+    (root / "h" / "findings").mkdir(parents=True)
+    monkeypatch.setattr(fr, "TARGETS_ROOT", root)
+    return root / "h" / "findings"
+
+
+def test_empty_tree_returns_empty_report(tree: Path) -> None:
+    rep = fr.read("h")
+    assert rep.is_empty
+    assert rep.buckets == []
+    assert rep.total == 0
+
+
+def test_absent_target_returns_empty(tmp_path: Path,
+                                       monkeypatch: pytest.MonkeyPatch,
+                                       ) -> None:
+    root = tmp_path / "targets"
+    root.mkdir()
+    monkeypatch.setattr(fr, "TARGETS_ROOT", root)
+    rep = fr.read("nope")
+    assert rep.is_empty
+
+
+# -- nuclei ----------------------------------------------------------
+
+
+def test_nuclei_jsonl_parsed(tree: Path) -> None:
+    (tree / "nuclei-batched.jsonl").write_text("\n".join([
+        json.dumps({"info": {"severity": "high", "name": "CVE-2024-X"},
+                     "matched-at": "https://api.ex.com"}),
+        json.dumps({"info": {"severity": "medium", "name": "SSRF"},
+                     "matched-at": "https://ex.com/endpoint"}),
+        "",
+        "not-json",
+    ]))
+    rep = fr.read("h")
+    assert rep.total == 2
+    assert rep.by_severity == {"high": 1, "medium": 1}
+    n = next(b for b in rep.buckets if b.tool == "nuclei")
+    assert n.files_scanned == 1
+    assert len(n.findings) == 2
+    assert n.findings[0].name == "CVE-2024-X"
+    assert n.findings[0].target == "https://api.ex.com"
+
+
+def test_nuclei_multiple_files_aggregated(tree: Path) -> None:
+    (tree / "nuclei-ssrf.jsonl").write_text(
+        json.dumps({"info": {"severity": "high", "name": "ssrf-cve"},
+                     "matched-at": "https://a.com"}) + "\n"
+    )
+    (tree / "nuclei-lfi.jsonl").write_text(
+        json.dumps({"info": {"severity": "critical",
+                                 "name": "lfi-arbitrary"},
+                     "matched-at": "https://b.com"}) + "\n"
+    )
+    rep = fr.read("h")
+    assert rep.total == 2
+    n = next(b for b in rep.buckets if b.tool == "nuclei")
+    assert n.files_scanned == 2
+
+
+# -- dalfox ----------------------------------------------------------
+
+
+def test_dalfox_array_shape(tree: Path) -> None:
+    (tree / "dalfox.json").write_text(json.dumps([
+        {"type": "V", "url": "https://ex.com/?q=<x>", "data": "payload"},
+        {"type": "G", "url": "https://ex.com/?p=<y>"},
+    ]))
+    rep = fr.read("h")
+    assert rep.total == 2
+    sev = {f.severity for f in rep.buckets[0].findings}
+    assert "high" in sev   # V (verify) → high
+    assert "low" in sev    # G (grep) → low
+
+
+def test_dalfox_object_with_pocs(tree: Path) -> None:
+    (tree / "dalfox.json").write_text(json.dumps({
+        "pocs": [{"type": "R", "url": "https://ex.com/"}],
+    }))
+    rep = fr.read("h")
+    assert rep.total == 1
+    assert rep.buckets[0].findings[0].severity == "medium"   # R → medium
+
+
+def test_dalfox_empty_file_tolerated(tree: Path) -> None:
+    (tree / "dalfox.json").write_text("")
+    rep = fr.read("h")
+    assert rep.total == 0
+
+
+# -- ffuf ------------------------------------------------------------
+
+
+def test_ffuf_json_parsed(tree: Path) -> None:
+    ffuf_dir = tree / "ffuf"
+    ffuf_dir.mkdir()
+    (ffuf_dir / "api_ex_com.json").write_text(json.dumps({
+        "results": [
+            {"url": "https://api.ex.com/admin", "status": 200},
+            {"url": "https://api.ex.com/backup", "status": 403},
+            {"url": "https://api.ex.com/x", "status": 500},
+        ],
+    }))
+    rep = fr.read("h")
+    assert rep.total == 3
+    f = next(b for b in rep.buckets if b.tool == "ffuf")
+    # 200 → info, 403 → low, 500 → unknown
+    sevs = [row.severity for row in f.findings]
+    assert sevs == ["info", "low", "unknown"]
+
+
+# -- sqlmap ----------------------------------------------------------
+
+
+def test_sqlmap_log_parsed(tree: Path) -> None:
+    sqlmap_dir = tree / "sqlmap" / "example.com"
+    sqlmap_dir.mkdir(parents=True)
+    (sqlmap_dir / "log").write_text(
+        "[12:34:00] [INFO] testing connection\n"
+        "[12:34:05] [INFO] Parameter: 'id' (GET)\n"
+        "    Type: boolean-based blind\n"
+        "[12:34:10] [INFO] Parameter: 'name' (POST)\n"
+    )
+    rep = fr.read("h")
+    s = next(b for b in rep.buckets if b.tool == "sqlmap")
+    assert len(s.findings) == 2
+    assert all(f.severity == "high" for f in s.findings)
+
+
+# -- commix ----------------------------------------------------------
+
+
+def test_commix_log_parsed(tree: Path) -> None:
+    commix_dir = tree / "commix" / "target1"
+    commix_dir.mkdir(parents=True)
+    (commix_dir / "log.txt").write_text(
+        "Starting commix test\n"
+        "The parameter 'cmd' is injectable.\n"
+        "The parameter 'IP' is Injectable.\n"
+    )
+    rep = fr.read("h")
+    c = next(b for b in rep.buckets if b.tool == "commix")
+    assert len(c.findings) == 2
+    assert {f.target for f in c.findings} == {"cmd", "IP"}
+
+
+# -- semgrep ---------------------------------------------------------
+
+
+def test_semgrep_parsed(tree: Path) -> None:
+    (tree / "semgrep.json").write_text(json.dumps({
+        "results": [
+            {"check_id": "python.xss",
+              "extra": {"severity": "HIGH"},
+              "path": "app.py",
+              "start": {"line": 42}},
+            {"check_id": "python.sqli",
+              "extra": {"severity": "critical"},
+              "path": "db.py",
+              "start": {"line": 10}},
+        ],
+    }))
+    rep = fr.read("h")
+    s = next(b for b in rep.buckets if b.tool == "semgrep")
+    assert len(s.findings) == 2
+    assert s.findings[0].target == "app.py:42"
+
+
+# -- mixed + severity_order -----------------------------------------
+
+
+def test_mixed_tools_aggregate(tree: Path) -> None:
+    (tree / "nuclei.jsonl").write_text(json.dumps({
+        "info": {"severity": "critical", "name": "rce-cve"},
+        "matched-at": "https://ex.com"}) + "\n")
+    (tree / "dalfox.json").write_text(json.dumps([
+        {"type": "V", "url": "https://ex.com/?q=<x>"},
+    ]))
+    rep = fr.read("h")
+    assert rep.total == 2
+    assert len(rep.buckets) == 2
+    assert {b.tool for b in rep.buckets} == {"nuclei", "dalfox"}
+
+
+def test_severity_order_known_values() -> None:
+    assert fr.severity_order("critical") < fr.severity_order("high")
+    assert fr.severity_order("high") < fr.severity_order("medium")
+    assert fr.severity_order("medium") < fr.severity_order("low")
+    assert fr.severity_order("low") < fr.severity_order("info")
+    assert fr.severity_order("info") < fr.severity_order("unknown")
+
+
+def test_severity_order_unknown_sorts_last() -> None:
+    assert fr.severity_order("bananas") == fr.severity_order("unknown")
+
+
+def test_corrupt_json_is_tolerated(tree: Path) -> None:
+    (tree / "nuclei.jsonl").write_text("not-json\n{bad\n")
+    (tree / "dalfox.json").write_text("{not valid json")
+    rep = fr.read("h")
+    assert rep.is_empty
+    # Files were scanned, but produced no findings — we don't crash.
+    for b in rep.buckets:
+        assert b.files_scanned >= 1

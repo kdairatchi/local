@@ -1,0 +1,288 @@
+"""Read findings/ outputs that /run's tools wrote.
+
+Each tool writes a different format:
+  nuclei.jsonl         → JSONL rows with .info.severity, .info.name
+  nuclei-batched.jsonl → same as nuclei.jsonl
+  nuclei-ssrf.jsonl    → same
+  ...                  → all nuclei outputs share the shape
+  dalfox.json          → JSON array of DalfoxEntry dicts
+  commix/              → directory tree; .txt logs under <target>/log
+  sqlmap/              → directory tree; log + CSV
+  ffuf/*.json          → ffuf JSON output with .results[]
+  semgrep.json         → semgrep SARIF-ish JSON with .results[]
+  <jsattack output>    → jsattack intel export JSON
+
+This module parses each shape into a common `FindingRow` list so
+/findings and /report draft can render them uniformly.
+
+Pure reader — never touches the network.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+TARGETS_ROOT = Path.home() / "claude-bug-bounty" / "targets"
+
+
+@dataclass(frozen=True)
+class FindingRow:
+    """One finding surfaced from a tool output."""
+    source_file: str       # relative path under findings/
+    tool: str              # nuclei | dalfox | sqlmap | commix | ffuf | semgrep | jsattack
+    severity: str          # info | low | medium | high | critical | unknown
+    name: str              # finding title / template id
+    target: str            # URL, host, or param the finding applies to
+
+
+@dataclass
+class ToolBucket:
+    """All findings from one tool, for display grouping."""
+    tool: str
+    findings: list[FindingRow] = field(default_factory=list)
+    files_scanned: int = 0
+    scan_errors: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FindingsReport:
+    handle: str
+    buckets: list[ToolBucket] = field(default_factory=list)
+    total: int = 0
+    by_severity: dict[str, int] = field(default_factory=dict)
+    findings_root: Path | None = None
+
+    @property
+    def is_empty(self) -> bool:
+        return self.total == 0
+
+
+# -- per-tool parsers ----------------------------------------------------
+
+
+def _parse_nuclei_jsonl(path: Path) -> list[FindingRow]:
+    out: list[FindingRow] = []
+    try:
+        with path.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                info = row.get("info") or {}
+                sev = str(info.get("severity") or "unknown").lower()
+                name = str(info.get("name") or
+                             row.get("template-id") or "nuclei-hit")
+                target = str(row.get("matched-at") or
+                               row.get("host") or
+                               row.get("url") or "")
+                out.append(FindingRow(
+                    source_file=path.name, tool="nuclei",
+                    severity=sev, name=name, target=target,
+                ))
+    except OSError:
+        pass
+    return out
+
+
+def _parse_dalfox_json(path: Path) -> list[FindingRow]:
+    """Dalfox writes either a JSON array or an object with `pocs`
+    key — tolerate both."""
+    out: list[FindingRow] = []
+    try:
+        text = path.read_text()
+        if not text.strip():
+            return []
+        data = json.loads(text)
+    except (OSError, json.JSONDecodeError):
+        return out
+    if isinstance(data, dict):
+        rows = data.get("pocs") or data.get("results") or []
+    else:
+        rows = data if isinstance(data, list) else []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        sev = str(row.get("severity") or "unknown").lower()
+        # Dalfox stores type like "G" / "V" / "R" for grep/verify/reflect.
+        # Translate the common ones to severity-ish labels.
+        kind = row.get("type", "")
+        if kind == "V":
+            sev = "high"
+        elif kind == "R":
+            sev = "medium"
+        elif kind == "G":
+            sev = "low"
+        out.append(FindingRow(
+            source_file=path.name, tool="dalfox",
+            severity=sev, name=f"xss ({kind or 'reflected'})",
+            target=str(row.get("url") or row.get("data") or ""),
+        ))
+    return out
+
+
+def _parse_ffuf_json(path: Path) -> list[FindingRow]:
+    out: list[FindingRow] = []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return out
+    for row in data.get("results") or []:
+        status = row.get("status", 0)
+        if status in (200, 301, 302, 307):
+            sev = "info"
+        elif status == 401:
+            sev = "low"
+        elif status == 403:
+            sev = "low"
+        else:
+            sev = "unknown"
+        out.append(FindingRow(
+            source_file=path.name, tool="ffuf",
+            severity=sev,
+            name=f"http-fuzz hit [{status}]",
+            target=str(row.get("url") or ""),
+        ))
+    return out
+
+
+def _parse_sqlmap_log(path: Path) -> list[FindingRow]:
+    """sqlmap writes <output-dir>/<target>/log. We grep for the
+    'the back-end DBMS is' + 'Parameter' lines. Heuristic — sqlmap
+    doesn't produce clean JSON."""
+    out: list[FindingRow] = []
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return out
+    # Look for vulnerability declarations.
+    for m in re.finditer(
+        r"Parameter:\s+'?([^'\s]+)'?\s*\(([^)]+)\)", text,
+    ):
+        param, method = m.group(1), m.group(2).strip()
+        out.append(FindingRow(
+            source_file=str(path.relative_to(path.parent.parent)),
+            tool="sqlmap", severity="high",
+            name=f"SQLi: {param} ({method})",
+            target=param,
+        ))
+    return out
+
+
+def _parse_commix_log(path: Path) -> list[FindingRow]:
+    """commix log mode: look for 'The parameter' + 'is injectable'."""
+    out: list[FindingRow] = []
+    try:
+        text = path.read_text(errors="replace")
+    except OSError:
+        return out
+    for m in re.finditer(
+        r"The parameter '([^']+)' is injectable", text, re.IGNORECASE,
+    ):
+        param = m.group(1)
+        out.append(FindingRow(
+            source_file=str(path.relative_to(path.parent.parent)),
+            tool="commix", severity="high",
+            name=f"Command injection: {param}",
+            target=param,
+        ))
+    return out
+
+
+def _parse_semgrep_json(path: Path) -> list[FindingRow]:
+    out: list[FindingRow] = []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return out
+    for row in data.get("results") or []:
+        sev = str((row.get("extra") or {}).get("severity") or
+                    "unknown").lower()
+        name = str(row.get("check_id") or "semgrep-finding")
+        target = f"{row.get('path', '?')}:{row.get('start', {}).get('line', '?')}"
+        out.append(FindingRow(
+            source_file=path.name, tool="semgrep",
+            severity=sev, name=name, target=target,
+        ))
+    return out
+
+
+# -- top-level reader ----------------------------------------------------
+
+
+def read(handle: str) -> FindingsReport:
+    """Walk targets/<handle>/findings/ and return a FindingsReport."""
+    findings_root = TARGETS_ROOT / handle / "findings"
+    rep = FindingsReport(handle=handle, findings_root=findings_root)
+    if not findings_root.is_dir():
+        return rep
+
+    buckets: dict[str, ToolBucket] = {}
+    def _b(tool: str) -> ToolBucket:
+        if tool not in buckets:
+            buckets[tool] = ToolBucket(tool=tool)
+        return buckets[tool]
+
+    # nuclei: any .jsonl file at the root
+    for path in sorted(findings_root.glob("nuclei*.jsonl")):
+        bucket = _b("nuclei")
+        bucket.files_scanned += 1
+        bucket.findings.extend(_parse_nuclei_jsonl(path))
+
+    # dalfox
+    for path in sorted(findings_root.glob("dalfox*.json")):
+        bucket = _b("dalfox")
+        bucket.files_scanned += 1
+        bucket.findings.extend(_parse_dalfox_json(path))
+
+    # ffuf (under ffuf/ subdir)
+    ffuf_dir = findings_root / "ffuf"
+    if ffuf_dir.is_dir():
+        for path in sorted(ffuf_dir.glob("*.json")):
+            bucket = _b("ffuf")
+            bucket.files_scanned += 1
+            bucket.findings.extend(_parse_ffuf_json(path))
+
+    # sqlmap (under sqlmap/<target>/log)
+    sqlmap_dir = findings_root / "sqlmap"
+    if sqlmap_dir.is_dir():
+        for log in sqlmap_dir.rglob("log"):
+            bucket = _b("sqlmap")
+            bucket.files_scanned += 1
+            bucket.findings.extend(_parse_sqlmap_log(log))
+
+    # commix (under commix/)
+    commix_dir = findings_root / "commix"
+    if commix_dir.is_dir():
+        for log in commix_dir.rglob("*.txt"):
+            bucket = _b("commix")
+            bucket.files_scanned += 1
+            bucket.findings.extend(_parse_commix_log(log))
+
+    # semgrep
+    for path in sorted(findings_root.glob("semgrep*.json")):
+        bucket = _b("semgrep")
+        bucket.files_scanned += 1
+        bucket.findings.extend(_parse_semgrep_json(path))
+
+    rep.buckets = sorted(buckets.values(), key=lambda b: b.tool)
+    rep.total = sum(len(b.findings) for b in rep.buckets)
+    for b in rep.buckets:
+        for f in b.findings:
+            rep.by_severity[f.severity] = \
+                rep.by_severity.get(f.severity, 0) + 1
+    return rep
+
+
+def severity_order(sev: str) -> int:
+    """Sort key for severity (lower = more urgent)."""
+    order = {"critical": 0, "high": 1, "medium": 2, "low": 3,
+              "info": 4, "unknown": 5}
+    return order.get(sev, 5)

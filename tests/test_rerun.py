@@ -1,7 +1,7 @@
-"""Tests for the /replay reconstruction logic.
+"""Tests for the /rerun reconstruction logic.
 
 The handler hands off to /run so most behavior is tested there.
-The claims specific to /replay are:
+The claims specific to /rerun are:
   - picks the MOST RECENT cluster of rows for a handle
   - extracts the phase list from step_label prefixes
   - expands batched 'nuclei:a+b+c' labels back into separate phases

@@ -63,7 +63,8 @@ COMMANDS = {
     "multi": "multi-target /run — SMART defaults: /multi <h1> <h2> ...  (auto-picks phases per handle via /fingerprint). Override with --phases or --no-auto. Flags: --mode cli|ai, --dry-run.",
     "history": "recent /run activity from hunt_journal: /history · /history <handle> · /history --limit N. Groups contiguous steps per target into runs, shows target · steps · status mix · elapsed · phases.",
     "next": "what to hunt next, ranked: /next [--limit N]. Reads targets/ + journal + /fingerprint per handle, scores by locked/fresh/campaigns/fail-signal/stale, prints the single-line next command for the top pick.",
-    "replay": "rerun the last /run for a target with the same phases: /replay <handle> [--mode cli|ai] [--dry-run]. Reads hunt_journal, pulls the phase list from the latest cluster of run-step rows, hands off to /run. Expands batched 'nuclei:a+b+c' back into separate phases.",
+    "rerun": "rerun the last /run for a target with the same phases: /rerun <handle> [--mode cli|ai] [--dry-run]. Reads hunt_journal, pulls the phase list from the latest cluster of run-step rows, hands off to /run. Expands batched 'nuclei:a+b+c' back into separate phases.",
+    "results": "parse tool outputs from targets/<h>/findings/: /results <handle> [--min-severity high|medium|low] [--limit N]. Reads nuclei/dalfox/ffuf/sqlmap/commix/semgrep outputs, groups by tool, severity-sorts.",
     "arsenal": "arsenal: /arsenal  (launch Go TUI, 200+ cheats, auto-paste selected)  ·  /arsenal html  (open local 310KB field manual in browser)  ·  /arsenal --search <q>  ·  /arsenal --category <c>  ·  /arsenal --where",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
@@ -137,7 +138,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
       "arsenal", "jsattack", "run", "gaps", "fingerprint", "oneliners",
-      "multi", "history", "next", "replay"],
+      "multi", "history", "next", "rerun", "results"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -3682,8 +3683,147 @@ def _oneliners_render(
     console.print(f"  {status}")
 
 
+def _handle_findings(arg: str, console: Console) -> None:
+    """/results <handle> [--min-severity high|medium|low]
+                         [--limit N]
+
+    Close the loop: after /run writes to targets/<h>/findings/,
+    this reads them back and summarizes.
+
+    Parses nuclei/dalfox/ffuf/sqlmap/commix/semgrep outputs into a
+    uniform FindingRow shape (via argus.findings_reader), groups by
+    tool, shows top findings sorted by severity. Pure reader.
+    """
+    import shlex
+    from argus import findings_reader as fr
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /results <handle> "
+                       "[--min-severity high|medium|low] "
+                       "[--limit N][/]")
+        return
+
+    handle = tokens[0].strip().lower()
+    min_sev = "info"
+    limit = 20
+    i = 1
+    while i < len(tokens):
+        if tokens[i] == "--min-severity" and i + 1 < len(tokens):
+            min_sev = tokens[i + 1].lower()
+            i += 2
+        elif tokens[i] == "--limit" and i + 1 < len(tokens):
+            try:
+                limit = max(1, min(500, int(tokens[i + 1])))
+            except ValueError:
+                console.print(f"  [err]--limit expects int[/]")
+                return
+            i += 2
+        else:
+            console.print(f"  [err]Unknown flag: {tokens[i]}[/]")
+            return
+
+    rep = fr.read(handle)
+
+    sev_summary = " · ".join(
+        f"[{_sev_style(k)}]{v} {k}[/]"
+        for k, v in sorted(rep.by_severity.items(),
+                             key=lambda kv: fr.severity_order(kv[0]))
+    ) or "[muted]none[/]"
+    console.print(Padding(Panel(
+        f"[accent]/results {handle}[/] · [muted]{rep.total} total · "
+        f"{len(rep.buckets)} tool(s)[/]"
+        + (f" · {sev_summary}" if rep.total else ""),
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+
+    if rep.is_empty:
+        if rep.findings_root and rep.findings_root.is_dir():
+            console.print(f"  [muted]{rep.findings_root} exists but "
+                           "parsed no findings. Tools might have "
+                           "written output nothing matched, or you "
+                           "need to run [accent]/run "
+                           f"{handle}[/] [muted]first.[/]")
+        else:
+            console.print(f"  [muted]No findings directory at "
+                           f"targets/{handle}/findings/. Run "
+                           f"[accent]/run {handle}[/] [muted]to "
+                           "populate it.[/]")
+        return
+
+    # Filter by min_severity.
+    min_rank = fr.severity_order(min_sev)
+    # Per-tool summary table.
+    tool_tbl = Table(box=None, padding=(0, 1), expand=True)
+    tool_tbl.add_column("tool", style="accent", width=10)
+    tool_tbl.add_column("files", style="muted", justify="right", width=6)
+    tool_tbl.add_column("total", style="muted", justify="right", width=6)
+    tool_tbl.add_column("severity breakdown", style="muted",
+                         overflow="fold")
+    for b in rep.buckets:
+        by_sev: dict[str, int] = {}
+        for f in b.findings:
+            by_sev[f.severity] = by_sev.get(f.severity, 0) + 1
+        breakdown = " · ".join(
+            f"[{_sev_style(k)}]{v} {k}[/]"
+            for k, v in sorted(by_sev.items(),
+                                 key=lambda kv: fr.severity_order(kv[0]))
+        ) or "[muted]—[/]"
+        tool_tbl.add_row(b.tool, str(b.files_scanned),
+                          str(len(b.findings)), breakdown)
+    console.print(Padding(Rule("[accent]per-tool[/]", style="muted",
+                                  align="left"), (0, 0, 0, 2)))
+    console.print(Padding(tool_tbl, (0, 0, 0, 4)))
+
+    # Flat top-findings list, severity-sorted.
+    all_rows: list = []
+    for b in rep.buckets:
+        for f in b.findings:
+            if fr.severity_order(f.severity) <= min_rank:
+                all_rows.append(f)
+    all_rows.sort(key=lambda f: (fr.severity_order(f.severity), f.tool))
+    shown = all_rows[:limit]
+
+    if shown:
+        top_tbl = Table(box=None, padding=(0, 1), expand=True)
+        top_tbl.add_column("sev", width=8)
+        top_tbl.add_column("tool", style="muted", width=10)
+        top_tbl.add_column("name", style="accent", overflow="fold")
+        top_tbl.add_column("target", style="muted", overflow="fold",
+                            max_width=40)
+        for f in shown:
+            top_tbl.add_row(
+                f"[{_sev_style(f.severity)}]{f.severity}[/]",
+                f.tool, f.name, f.target,
+            )
+        console.print(Padding(Rule(
+            f"[accent]top {len(shown)} / {len(all_rows)} findings "
+            f"(≥{min_sev})[/]", style="muted", align="left"),
+            (0, 0, 0, 2)))
+        console.print(Padding(top_tbl, (0, 0, 0, 4)))
+
+    console.print(f"\n  [muted]Filters: /results {handle} "
+                   "--min-severity high · --limit 50[/]")
+
+
+def _sev_style(sev: str) -> str:
+    """Pick a theme color for a severity label."""
+    return {
+        "critical": "err",
+        "high":     "err",
+        "medium":   "accent",
+        "low":      "muted",
+        "info":     "muted",
+        "unknown":  "muted",
+    }.get(sev, "muted")
+
+
 def _handle_replay(arg: str, console: Console) -> None:
-    """/replay <handle> [--mode cli|ai] [--dry-run]
+    """/rerun <handle> [--mode cli|ai] [--dry-run]
 
     Rerun the most recent /run for `handle`. Extracts the phase list
     from the journal's step_label fields (phase <name> (cli)), drops
@@ -3704,7 +3844,7 @@ def _handle_replay(arg: str, console: Console) -> None:
         console.print(f"  [err]Bad args: {e}[/]")
         return
     if not tokens:
-        console.print("  [err]Usage: /replay <handle> "
+        console.print("  [err]Usage: /rerun <handle> "
                        "[--mode cli|ai] [--dry-run][/]")
         return
 
@@ -3788,7 +3928,7 @@ def _handle_replay(arg: str, console: Console) -> None:
         inner += " " + " ".join(shlex.quote(a) for a in passthrough)
 
     console.print(Padding(Panel(
-        f"[accent]/replay {handle}[/] · [muted]{len(phases)} "
+        f"[accent]/rerun {handle}[/] · [muted]{len(phases)} "
         f"phase(s) from journal · last run "
         f"{rows[0].get('ts', '?')}[/]",
         border_style="muted", padding=(0, 1), expand=False,
@@ -6259,8 +6399,10 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_history(arg, console)
     elif cmd == "next":
         _handle_next(arg, console)
-    elif cmd == "replay":
+    elif cmd == "rerun":
         _handle_replay(arg, console)
+    elif cmd == "results":
+        _handle_findings(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

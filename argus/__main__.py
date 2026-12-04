@@ -47,6 +47,7 @@ COMMANDS = {
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
+    "prompts": "named prompt templates: /prompts  ·  /prompts show|save|use|delete <name>  ·  /prompts install  — saved attack-methodology prompts with {{var}} templating",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -124,9 +125,10 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      "Scaffold ~/claude-bug-bounty/targets/<handle>/ · one-screen or "
      "per-handle view of findings, evidence, scope snapshots, retro."),
     ("Both modes · hooks + starter packs",
-     ["hooks"],
-     "Lifecycle hooks (pre/post tool, session start, pilot start/end) — "
-     "see /commands install, /workflow install for the other starters."),
+     ["hooks", "prompts"],
+     "Lifecycle hooks (pre/post tool, session start, pilot start/end), "
+     "named prompt templates — see /commands install, /workflow install, "
+     "/prompts install for the starter packs."),
     ("Both modes · lab environments",
      ["lab"],
      "Discover, inspect, launch, or stop local lab environments."),
@@ -1661,6 +1663,159 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_prompts(arg: str, agent: "Agent", console: Console) -> None:
+    """/prompts                              — list saved
+    /prompts show <name>                     — print body
+    /prompts save <name> <text>              — save explicit text
+    /prompts save <name> --last              — save the last user message
+    /prompts use <name> [--var k=v ...]      — inject as next turn
+    /prompts delete <name>
+    /prompts install [--force]               — starter attack-method pack
+
+    Named prompt templates for recurring attack methodologies. Stored
+    at ~/.argus/prompts/<name>.md with YAML frontmatter.
+    """
+    import re as _re
+    import shlex
+    from argus import prompts as prompts_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+
+    if not tokens or tokens[0] == "list":
+        rows = prompts_mod.list_all()
+        if not rows:
+            console.print(f"  [muted]No prompts at {prompts_mod.PROMPTS_DIR}[/]")
+            console.print("  [muted]Seed the starter pack: "
+                           "[accent]/prompts install[/][/]")
+            return
+        t = Table(box=None, padding=(0, 1), expand=False)
+        t.add_column("name", style="accent", max_width=22, overflow="ellipsis")
+        t.add_column("category", style="muted", max_width=14)
+        t.add_column("tags", style="muted", max_width=24, overflow="ellipsis")
+        t.add_column("summary", style="muted", max_width=60, overflow="ellipsis")
+        for p in rows:
+            t.add_row(p.name, p.category or "·",
+                       ", ".join(p.tags) if p.tags else "·", p.short())
+        console.print(Padding(t, (0, 0, 0, 2)))
+        console.print(f"  [muted]{len(rows)} prompt(s) · "
+                       f"{prompts_mod.PROMPTS_DIR}[/]")
+        return
+
+    sub = tokens[0]
+
+    if sub == "install":
+        force = "--force" in tokens[1:]
+        created = prompts_mod.install_starter(force=force)
+        if not created:
+            console.print("  [muted]All starter prompts already present. "
+                           "Use --force to overwrite.[/]")
+            return
+        console.print(f"  [ok]Installed[/] {len(created)} starter "
+                       f"prompt(s): [muted]{', '.join(created)}[/]")
+        console.print(f"  [muted]Location: {prompts_mod.PROMPTS_DIR}[/]")
+        return
+
+    if sub == "show":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /prompts show <name>[/]")
+            return
+        p = prompts_mod.get(tokens[1])
+        if not p:
+            console.print(f"  [err]No prompt named {tokens[1]!r}[/]")
+            return
+        console.print(f"  [accent]{p.name}[/] "
+                       f"[muted]({p.category or 'uncategorized'}"
+                       + (f" · {', '.join(p.tags)}" if p.tags else "")
+                       + ")[/]")
+        for line in p.body.strip().splitlines():
+            console.print(f"  [muted]│[/] {line}")
+        console.print(f"  [muted]{p.path}[/]")
+        return
+
+    if sub == "delete":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /prompts delete <name>[/]")
+            return
+        ok = prompts_mod.delete(tokens[1])
+        marker = "[ok]Deleted[/]" if ok else "[err]Not found:[/]"
+        console.print(f"  {marker} {tokens[1]}")
+        return
+
+    if sub == "save":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /prompts save <name> "
+                           "(<text> | --last)[/]")
+            return
+        name = tokens[1]
+        if "--last" in tokens[2:]:
+            last = agent.conv.last_user_text().strip()
+            if not last:
+                console.print("  [err]No prior user message to save.[/]")
+                return
+            body = last
+        else:
+            body = " ".join(tokens[2:]).strip()
+            if not body:
+                console.print("  [err]Provide prompt text or pass --last.[/]")
+                return
+        try:
+            p = prompts_mod.save(name, body)
+        except ValueError as e:
+            console.print(f"  [err]{e}[/]")
+            return
+        console.print(f"  [ok]Saved[/] [accent]{p.name}[/] "
+                       f"[muted]→ {p.path}[/]")
+        return
+
+    if sub == "use":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /prompts use <name> "
+                           "[--var key=value ...][/]")
+            return
+        name = tokens[1]
+        p = prompts_mod.get(name)
+        if not p:
+            console.print(f"  [err]No prompt named {name!r}[/]")
+            return
+        variables: dict[str, str] = {}
+        i = 2
+        while i < len(tokens):
+            if tokens[i] == "--var" and i + 1 < len(tokens):
+                raw = tokens[i + 1]
+                if "=" not in raw:
+                    console.print(f"  [err]--var expects key=value, got "
+                                   f"{raw!r}[/]")
+                    return
+                k, v = raw.split("=", 1)
+                variables[k] = v
+                i += 2; continue
+            console.print(f"  [err]Unknown /prompts use arg: {tokens[i]}[/]")
+            return
+        rendered = prompts_mod.render(p, variables)
+        # Flag unresolved placeholders instead of silently sending them.
+        unresolved = set(_re.findall(r"\{\{([a-zA-Z0-9_]+)\}\}", rendered))
+        if unresolved:
+            console.print(f"  [err]Unresolved placeholders:[/] "
+                          f"[accent]{', '.join(sorted(unresolved))}[/]")
+            console.print(f"  [muted]Pass them with --var "
+                           f"{next(iter(unresolved))}=value[/]")
+            return
+        if agent.mode != "ai":
+            console.print("  [err]/prompts use needs ai mode. "
+                           "Switch with [accent]/mode ai[/].[/]")
+            return
+        console.print(f"  [ok]Running prompt[/] [accent]{p.name}[/] "
+                       f"[muted]({len(rendered):,} chars)[/]")
+        run_turn(agent, rendered, agent.ui, console)
+        return
+
+    console.print(f"  [err]Unknown /prompts subcommand: {sub}[/]")
 
 
 def _handle_recon(arg: str, console: Console) -> None:
@@ -3450,6 +3605,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_csv(arg, console)
     elif cmd == "recon":
         _handle_recon(arg, console)
+    elif cmd == "prompts":
+        _handle_prompts(arg, agent, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd in ("dedup", "chain", "replay", "retest"):

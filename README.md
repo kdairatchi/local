@@ -151,6 +151,14 @@ Grouped in `/help`. The highlights:
 - `/review` — adversarial self-review of the last assistant turn
 - `/doctor` — health sheet with starter-pack presence
 
+**Prompts — named attack-methodology templates**
+- `/prompts` — list what's saved; stored at `~/.argus/prompts/<name>.md`
+- `/prompts save <name> --last` — save the last user message
+- `/prompts save <name> <text>` — save explicit text
+- `/prompts show <name>` — print body
+- `/prompts use <name> --var key=value` — inject as next turn (with `{{var}}` substitution)
+- `/prompts install` — starter pack: `recon-triage`, `impact-escalation`, `pivot-from-prior`, `scope-verify`, `cvss-justify`, `js-mining`, `retest-plan`
+
 ## MCP tools (10) — Claude Code / Desktop bridge
 
 ```jsonc

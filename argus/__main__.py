@@ -4397,16 +4397,35 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
             console.print(f"  Reasoning effort: [accent]{agent.effort}[/]")
     elif cmd == "profile":
         if not arg:
-            console.print(f"  Profile: [accent]{agent.profile.name}[/]  "
-                          f"[muted]({', '.join(PROFILES)})[/]")
+            # One-line role summary per profile so the choice is readable.
+            _PROFILE_HINTS = {
+                "coding":   "software engineering — read, write, run code",
+                "pentest":  "bounty / engagement — scope + impact floor, "
+                            "exhaustive coverage checklist",
+                "recon":    "surface mapping only — no probes, no payloads",
+                "research": "security research / variant hunting / patch "
+                            "archaeology — depth over speed",
+                "audit":    "static source/binary review — sinks on sources, "
+                            "no network traffic",
+            }
+            console.print(f"  Current profile: [accent]{agent.profile.name}[/]")
+            for name in PROFILES:
+                hint = _PROFILE_HINTS.get(name, "")
+                marker = "[ok]●[/]" if name == agent.profile.name else "[muted]·[/]"
+                console.print(f"    {marker} [accent]{name:9s}[/] "
+                               f"[muted]— {hint}[/]")
+            console.print(f"  [muted]Switch with [accent]/profile <name>[/] "
+                           f"(starts a new session, system prompt is frozen)[/]")
         elif arg not in PROFILES:
-            console.print(f"  [err]Unknown profile. Choose: {', '.join(PROFILES)}[/]")
+            console.print(f"  [err]Unknown profile. Choose: "
+                           f"{', '.join(PROFILES)}[/]")
         else:
             agent.save()
             agent.cfg.profile = arg
             agent.profile = get_profile(arg)
             agent.new_session()  # the system prompt is frozen per session
-            console.print(f"  [ok]Switched to[/] [accent]{arg}[/] [muted]profile — new session started.[/]")
+            console.print(f"  [ok]Switched to[/] [accent]{arg}[/] "
+                           f"[muted]profile — new session started.[/]")
     elif cmd == "context":
         c = agent.conv
         console.print(f"  Context ~{c.tokens:,} tokens · soft limit {agent.cfg.soft_limit:,} · "

@@ -164,6 +164,15 @@ Grouped in `/help`. The highlights:
 - **exploit** (12): `http-fuzz` · `xss` · `rce` · `ssrf` · `sqli` · `idor` (auth-needed, last-resort) · `auth-bypass` · `lfi` · `cve-match` · `subdomain-takeover` · `cors-misconfig` · `cloud-bucket`
 - **finalize** (4): `chain-build` · `retest` · `dedupe-check` · `report-draft`
 
+**Profiles — 5 role presets** (`/profile`, `--profile`)
+- `coding` — software engineering: read, write, run code (default)
+- `pentest` — bounty / engagement: scope + impact floor, exhaustive coverage checklist (effort: medium)
+- `recon` — surface mapping only, no probes, no payloads (effort: low)
+- `research` — security research / variant hunting / patch archaeology, depth over speed (effort: high)
+- `audit` — static source/binary review, sinks on sources, no network traffic (effort: high)
+
+Each sets the agent's role in the frozen system prompt. The pentest-only coverage-nudge gate stays scoped to pentest; the other four profiles don't get nagged for incomplete checklists. Switch with `/profile <name>` (starts a new session — system prompt is frozen per session).
+
 **Tool inventory** — two parallel catalogs
 - `/tools` — `~/tools/` (external OSS CLIs) grouped by hunt phase. Zero unmapped on the maintainer's machine (89/89). Static mapping in `argus/tool_audit.py`; extend when `~/tools` grows.
 - `/tools --bbcli` — `~/claude-bug-bounty/tools/` (first-party helpers) grouped by function tag: `platform-h1`, `programs-db`, `scope-mgmt`, `target-picking`, `reports`, `intel`, `scanners`, `arsenal`, `fuzz`, `sandbox`, `bench`, `jsattack`, `wrappers`. Each H1-specific tool (`h1_idor_scanner.py`, `h1_oauth_tester.py`, `h1_race.py`, `hackerone_api.py`, …) lives under `platform-h1`; `new_target.sh` under `target-setup`. Mapping in `argus/bbcli_tools_audit.py`.

@@ -208,7 +208,8 @@ def test_bash_timeout_is_reported(make_agent):
 
 def test_profile_sets_system_prompt_and_persists(make_agent, workdir):
     from argus.profiles import PROFILES
-    assert set(PROFILES) == {"coding", "pentest"}
+    assert set(PROFILES) == {"coding", "pentest", "recon", "research",
+                              "audit"}
 
     agent, client = make_agent([reply("ok")], profile="pentest")
     assert "AUTHORIZED security engagement" in agent.conv.system_prompt

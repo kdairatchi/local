@@ -445,4 +445,4 @@ class TerminalUI:
         grid.add_row(logo, info)
         self.console.print(Panel(grid, box=box.ROUNDED, border_style="accent.dim", padding=(0, 1)))
         self.console.print("  [muted]/help · Enter to send · Esc+Enter newline · Ctrl-O expand thinking · "
-                           "Ctrl-C interrupt · Ctrl-D exit[/]")
+                           "Ctrl-C interrupt (2× or `exit` to quit) · Ctrl-D exit[/]")

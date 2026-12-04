@@ -206,6 +206,40 @@ class SlashCompleter(Completer):
                     yield Completion("/" + cmd, start_position=-len(text), display_meta=desc)
 
 
+def _print_friendly_error(exc: Exception, agent: "Agent", console: Console) -> None:
+    """Translate the most common opaque server errors into a one-liner
+    the operator can act on. Falls through to the raw text for anything
+    we don't recognize."""
+    text = str(exc)
+    low = text.lower()
+    # LM Studio's "exceed_context_size_error" — the model's n_ctx is
+    # smaller than sift's soft_limit, and compaction can't help because
+    # even the compacted prompt would exceed it. Tell the operator
+    # exactly what to do.
+    if "exceed_context_size_error" in text or "exceeds the available context size" in low:
+        import re
+        tokens = re.search(r"\((\d+) tokens\)\s+exceeds", text)
+        ctx = re.search(r"context size \((\d+) tokens\)", text)
+        detail = []
+        if tokens: detail.append(f"prompt={int(tokens.group(1)):,} tokens")
+        if ctx: detail.append(f"model ctx={int(ctx.group(1)):,} tokens")
+        console.print(f"  [err]Model context exceeded[/] "
+                      f"[muted]({' · '.join(detail) if detail else text[:120]})[/]")
+        console.print("  [muted]Fix in order of friction:[/]")
+        console.print("    [muted]• raise the model's context in LM Studio (My Models "
+                      "→ server config → Context Length)[/]")
+        console.print("    [muted]• switch to a longer-ctx model: [accent]/model <id>[/][/]")
+        console.print("    [muted]• reset this session:            [accent]/new[/][/]")
+        return
+    if "Connection refused" in text or "Connection error" in text:
+        console.print(f"  [err]Backend disconnected[/] "
+                      f"[muted]({agent.cfg.backend} at {agent.cfg.server_url})[/]")
+        console.print("  [muted]Check the server, then retry. "
+                      "Run [accent]/doctor[/] [muted]to probe.[/]")
+        return
+    console.print(f"  [err]{type(exc).__name__}: {exc}[/]")
+
+
 def key_bindings(ui: TerminalUI) -> KeyBindings:
     kb = KeyBindings()
 
@@ -3513,6 +3547,10 @@ def main() -> None:
                             completer=SlashCompleter(), complete_while_typing=True,
                             key_bindings=key_bindings(ui), multiline=True,
                             bottom_toolbar=toolbar(agent), style=PROMPT_STYLE)
+    # Second Ctrl+C in a row at the empty prompt exits. Tracks since the
+    # last successful line so rapid double-tap breaks the loop even when
+    # a model call isn't in flight.
+    consecutive_sigints = 0
     while True:
         try:
             # Prompt prefix shows the current mode so the user never guesses
@@ -3520,25 +3558,42 @@ def main() -> None:
             prefix = f"\n{agent.mode}❯ "
             line = session.prompt([("class:prompt", prefix)],
                                   prompt_continuation=lambda w, n, s: "  ").strip()
+            consecutive_sigints = 0
         except KeyboardInterrupt:
+            consecutive_sigints += 1
+            if consecutive_sigints >= 2:
+                console.print("  [muted]Double Ctrl-C — exiting. "
+                              "(Next time: Ctrl-D, or type [accent]exit[/][muted].)[/]")
+                break
+            console.print("  [muted]Ctrl-C again to exit, or type [accent]exit[/][muted] / Ctrl-D.[/]")
             continue
         except EOFError:
             break
         if not line:
             continue
+        # Bare exit / quit / q — same as /quit. Users expect this from every
+        # REPL and typing it into a hung ai-mode prompt is a legit
+        # "please exit" signal. Only applies when the line is EXACTLY one
+        # of those words so it doesn't swallow "quit the hunt and start over".
+        if line.lower() in ("exit", "quit", "q", ":q"):
+            break
         if line.startswith("/"):
             try:
                 if not handle_command(line, agent, ui, console):
                     break
             except (KeyboardInterrupt, ServerError, RuntimeError) as e:
                 ui.clear_status()
-                console.print(f"  [err]{type(e).__name__}: {e}[/]")
+                _print_friendly_error(e, agent, console)
             continue
         # Non-slash dispatch depends on mode.
         if agent.mode == "bbcli":
             _run_bbcli(line, console)
         else:
-            run_turn(agent, line, ui, console)
+            try:
+                run_turn(agent, line, ui, console)
+            except (ServerError, RuntimeError) as e:
+                ui.clear_status()
+                _print_friendly_error(e, agent, console)
     # Stop any in-flight autonomous driver (pilot or campaign) before saving
     # — otherwise daemon threads keep writing to the journal after the user
     # thinks they quit.

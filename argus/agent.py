@@ -365,8 +365,11 @@ class Agent:
             self.compact()
         if self.conv.tokens > self.cfg.hard_limit:
             raise RuntimeError(
-                f"context is {self.conv.tokens:,} tokens, above hard_limit {self.cfg.hard_limit:,}. "
-                "Send a shorter message or raise hard_limit.")
+                f"context is {self.conv.tokens:,} tokens, above hard_limit "
+                f"{self.cfg.hard_limit:,}. The current model's context window is "
+                f"too small for this conversation. Fix: raise the model's context in "
+                f"LM Studio (My Models → server config → Context Length), switch to "
+                f"a longer-ctx model (/model <id>), or start fresh (/new).")
 
     # -- tools ---------------------------------------------------------------
 

@@ -148,8 +148,15 @@ def test_semicolon_dialect_sniffed(tmp_path: Path) -> None:
     assert [e.identifier for e in imp.out_of_scope] == ["legacy.mapbox.com"]
 
 
-def test_flat_csv_without_eligibility_column(tmp_path: Path) -> None:
-    # A plain scope list (one column) should all land in-scope.
+def test_flat_csv_without_eligibility_column_defaults_to_unknown(
+    tmp_path: Path,
+) -> None:
+    # SAFETY REGRESSION: a plain scope list with no eligibility column
+    # used to auto-promote every row to in-scope. The honest-audit
+    # review flagged this: a pentest workflow must not infer scope
+    # admission from an absent column. Every row should land in the
+    # unknown bucket, requiring the operator to confirm eligibility
+    # before active operations.
     p = tmp_path / "mapbox-scope.csv"
     p.write_text(
         "target\napi.mapbox.com\n*.mapbox.com\nmaps.mapbox.com\n",
@@ -157,5 +164,8 @@ def test_flat_csv_without_eligibility_column(tmp_path: Path) -> None:
     )
     imp = csv_import.parse_scope_csv(p)
     assert imp.handle == "mapbox"
-    assert len(imp.in_scope) == 3
+    assert not imp.in_scope
     assert not imp.out_of_scope
+    assert len(imp.unknown) == 3
+    # eligible stays None (tri-state) for these rows.
+    assert all(e.eligible is None for e in imp.unknown)

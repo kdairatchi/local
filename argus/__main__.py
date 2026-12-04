@@ -65,7 +65,7 @@ COMMANDS = {
     "share": "write a session dossier into ~/.argus/share and copy its file:// URL to the clipboard",
     "evidence": "PoC evidence bucket: /evidence capture <handle> --name <file> --from last-bbcli [--severity sev] [--vuln-class vc] [--title ...] · /evidence list <handle>",
     "cvss": "CVSS 3.1 Base score — pure-Python calculator: /cvss <vector>",
-    "scope": "scope ops: /scope <handle> · /scope diff <handle> · /scope snapshot <handle>",
+    "scope": "scope ops: /scope <handle> · /scope diff <handle> · /scope snapshot <handle> · /scope check <handle> <host>…  (deterministic gate: in_scope / out_of_scope / unknown / no_scope_recorded)",
     "intel": "pre-hunt intel surface: /intel <target> [vuln-class]  (bbcli intel + SearXNG CVE follow-up)",
     "dedup": "check a lead against the reports DB: /dedup <handle> [--vuln-class vc]  (passthrough to bbcli)",
     "chain": "chain candidates from a proven finding: /chain <handle> <finding>  (bbcli passthrough) · /chain plan <handle> --from <vuln_class>  (sift planner — cites journal, reports, recon pivot)",
@@ -2851,17 +2851,58 @@ def _handle_scope(arg: str, console: Console) -> None:
     """/scope <handle>              — print live scope via bbcli
     /scope diff <handle>           — diff live scope against last snapshot
     /scope snapshot <handle>       — take a snapshot now
+    /scope check <handle> <host>…  — deterministic scope gate against
+                                     the handle's recorded SCOPE.md +
+                                     scope.json. Each host gets a
+                                     verdict: in_scope / out_of_scope /
+                                     unknown / no_scope_recorded.
 
     The diff path catches the case where a bounty program silently
     dropped a path from scope since the last snapshot was taken.
+    The check path is the hard gate active operations SHOULD consult
+    before running — no match = NOT in-scope (not "probably ok").
     """
     import shlex
     from argus import scope_diff
     tokens = shlex.split(arg) if arg else []
     if not tokens:
-        console.print("  [err]Usage: /scope <handle>  ·  /scope diff <handle>  ·  /scope snapshot <handle>[/]")
+        console.print("  [err]Usage: /scope <handle>  ·  /scope diff <handle>  ·  /scope snapshot <handle>  ·  /scope check <handle> <host>…[/]")
         return
     sub = tokens[0]
+    if sub == "check":
+        if len(tokens) < 3:
+            console.print("  [err]Usage: /scope check <handle> <host>…[/]")
+            return
+        from argus import scope_gate
+        handle = tokens[1]
+        hosts = tokens[2:]
+        r = scope_gate.check(hosts, handle)
+        if r.scope_file is None:
+            console.print(f"  [err]No recorded scope for {handle!r}[/] "
+                           f"[muted](targets/{handle}/scope/scope.json "
+                           "and SCOPE.md both missing). "
+                           "Run [accent]/csv <path>[/] [muted]or "
+                           "[accent]/new-target[/] [muted]first.[/]")
+            for v in r.host_verdicts:
+                console.print(f"    [err]no_scope_recorded[/] {v.host}")
+            return
+        console.print(f"  [muted]Gate for[/] [accent]{r.handle}[/] "
+                       f"[muted]— source: {r.scope_file.name} · "
+                       f"{r.summary}[/]")
+        for v in r.host_verdicts:
+            if v.status == "in_scope":
+                tag = "[ok]in_scope[/]"
+            elif v.status == "out_of_scope":
+                tag = "[err]out_of_scope[/]"
+            else:
+                tag = "[err]unknown[/]"
+            match = (f" [muted](via {v.matched_pattern!r})[/]"
+                      if v.matched_pattern else "")
+            console.print(f"    {tag} {v.host}{match}")
+        if r.any_out_of_scope or r.any_unknown:
+            console.print("  [err]Not safe to run active operations "
+                           "against the flagged hosts.[/]")
+        return
     if sub == "diff":
         if len(tokens) < 2:
             console.print("  [err]Usage: /scope diff <handle>[/]")
@@ -4496,13 +4537,21 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
                 console.print(f"  [err]Unknown profile {only!r}. "
                                f"Known: {', '.join(PROFILES)}[/]")
                 return True
+            # Honest label: the % only measures whether a profile's
+            # role/focus TEXT cites each expected tool — it does NOT
+            # prove those tools are installed, reachable, or policy-
+            # gated. See /doctor for installed-tool checks.
+            console.print(f"  [muted]Catalog-coverage: whether the "
+                           "profile text cites each expected tool. "
+                           "NOT a run-readiness check — see [accent]/doctor"
+                           "[/] [muted]for installed-tool status.[/]")
             for a in audits:
                 pct = int(a.coverage * 100)
                 mcount = len(a.missing)
                 active = "[ok]●[/]" if a.name == agent.profile.name \
                           else "[muted]·[/]"
                 console.print(f"  {active} [accent]{a.name:9s}[/] "
-                               f"[muted]coverage={pct}%  "
+                               f"[muted]catalog-coverage={pct}%  "
                                f"present={len(a.present)}  "
                                f"missing={mcount}[/]")
                 if not a.refs:

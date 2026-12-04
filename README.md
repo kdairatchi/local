@@ -93,12 +93,16 @@ Each profile names the tools it actually reaches for. `/profile audit` surfaces 
 
 ```
 > /profile audit
-  · coding     coverage=100%  present=4   complete
-  · pentest    coverage=100%  present=9   complete
-  · recon      coverage=100%  present=10  complete
-  ● research   coverage=100%  present=11  complete
-  · audit      coverage=100%  present=9   complete
+  Catalog-coverage: whether the profile text cites each expected tool.
+  NOT a run-readiness check — see /doctor for installed-tool status.
+  · coding     catalog-coverage=100%  present=4   complete
+  · pentest    catalog-coverage=100%  present=9   complete
+  · recon      catalog-coverage=100%  present=10  complete
+  ● research   catalog-coverage=100%  present=11  complete
+  · audit      catalog-coverage=100%  present=9   complete
 ```
+
+The percentage only measures whether a profile's **text** cites each expected tool — it does **not** prove those tools are installed, reachable, or policy-gated. `/doctor` is the run-readiness check.
 
 ---
 
@@ -275,6 +279,7 @@ Grouped under `/help`. One line per command.
 | `/csv <path>` | Import scope CSV; auto-detect handle, merge into SCOPE.md preserving manual sections, write `scope/scope.json` |
 | `/scope snapshot <h>` | Lock a baseline for diff later |
 | `/scope diff <h>` | Live scope vs. last snapshot |
+| `/scope check <h> <host>…` | Deterministic scope gate — each host gets a verdict: `in_scope` / `out_of_scope` / `unknown` / `no_scope_recorded`. Reads `scope/scope.json` first, falls back to `SCOPE.md` (both csv-import markers AND bbcli heading format). No match = **unknown**, not in-scope. |
 
 ### Recon
 

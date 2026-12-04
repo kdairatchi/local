@@ -88,8 +88,13 @@ def _evidence_counts(root: Path | None = None) -> dict[str, int]:
     return out
 
 
+# Module-level so tests can monkeypatch this, same pattern as
+# SHARED_JOURNAL and the evidence module's EVIDENCE_ROOT.
+SNAPSHOT_ROOT = Path.home() / ".argus" / "scope-snapshots"
+
+
 def _snapshot_counts() -> dict[str, int]:
-    root = Path.home() / ".argus" / "scope-snapshots"
+    root = SNAPSHOT_ROOT
     out: dict[str, int] = {}
     if not root.exists():
         return out

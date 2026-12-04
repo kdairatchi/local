@@ -1580,6 +1580,7 @@ def test_mcp_workflow_list_shape(tmp_path, monkeypatch):
 def test_dashboard_empty_when_no_sources(tmp_path, monkeypatch):
     from argus import dashboard, evidence
     monkeypatch.setattr(dashboard, "SHARED_JOURNAL", tmp_path / "nope.jsonl")
+    monkeypatch.setattr(dashboard, "SNAPSHOT_ROOT", tmp_path / "snaps")
     monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
     data = dashboard.collect()
     assert data.rows == []

@@ -53,8 +53,11 @@ class ScopeEntry:
     identifier: str
     asset_type: str = ""
     instruction: str = ""
-    eligible: bool = True   # defaults to in-scope; a row that says
-                            # otherwise flips it
+    # Tri-state: True = in-scope, False = out-of-scope, None = unknown.
+    # None is the safe default for rows without a recognized
+    # eligibility column — a pentest workflow must confirm before
+    # treating an unknown row as in-scope.
+    eligible: bool | None = None
     bounty: bool = True
     severity: str = ""
     tags: str = ""
@@ -168,11 +171,20 @@ def parse_scope_csv(path: Path, handle: str | None = None) -> ScopeImport:
             continue
         elig_raw = _pick(row, "eligible")
         bounty_raw = _pick(row, "bounty")
+        # SAFETY: unresolved eligibility stays `None` — an entry that
+        # didn't come with a recognized eligibility signal must NOT be
+        # auto-promoted to in-scope. The bucket below decides routing.
+        if elig_raw and _is_falsy(elig_raw):
+            eligible_flag: bool | None = False
+        elif elig_raw and _is_truthy(elig_raw):
+            eligible_flag = True
+        else:
+            eligible_flag = None
         entry = ScopeEntry(
             identifier=ident,
             asset_type=_pick(row, "asset_type"),
             instruction=_pick(row, "instruction"),
-            eligible=not _is_falsy(elig_raw) if elig_raw else True,
+            eligible=eligible_flag,
             bounty=_is_truthy(bounty_raw) if bounty_raw
                    else not _is_falsy(bounty_raw),
             severity=_pick(row, "severity"),
@@ -183,12 +195,14 @@ def parse_scope_csv(path: Path, handle: str | None = None) -> ScopeImport:
             out_of_scope.append(entry)
         elif elig_raw and _is_truthy(elig_raw):
             in_scope.append(entry)
-        elif elig_raw:
-            unknown.append(entry)
         else:
-            # No eligibility column at all — treat everything as in-scope,
-            # same way bbcli does for a flat scope list.
-            in_scope.append(entry)
+            # Either an unknown-looking value (elig_raw present, neither
+            # truthy nor falsy) OR no eligibility column at all. In BOTH
+            # cases the safe default is unknown — a pentest workflow must
+            # confirm eligibility before treating the asset as in-scope.
+            # Reversal of prior behavior (which auto-admitted bare rows
+            # as in-scope); flagged by the honest-audit review.
+            unknown.append(entry)
     return ScopeImport(handle=handle, in_scope=in_scope,
                         out_of_scope=out_of_scope, unknown=unknown,
                         source_path=path, detected_kind="scope")

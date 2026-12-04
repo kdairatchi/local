@@ -1918,9 +1918,18 @@ def _handle_digest(arg: str, console: Console) -> None:
     if not rows:
         console.print("  [muted]No targets with recent activity.[/]")
         return
-    t = Table(box=None, padding=(0, 2))
-    for col in ("handle", "score", "pay/hr", "fresh", "wins", "worked", "dead", "try-next"):
-        t.add_column(col, style="muted")
+    # Width-aware layout: numeric columns get fixed widths so they don't
+    # wrap, handle gets a 24-char cap (overflow ellipsized), the three
+    # multi-value columns share the remaining width via Rich's ratio.
+    t = Table(box=None, padding=(0, 1), expand=False)
+    t.add_column("handle", style="accent", max_width=24, overflow="ellipsis")
+    t.add_column("score", style="muted", justify="right", width=7)
+    t.add_column("pay/hr", style="muted", justify="right", width=6)
+    t.add_column("fresh", style="muted", justify="right", width=5)
+    t.add_column("wins", style="muted", justify="right", width=4)
+    t.add_column("worked", style="muted", max_width=18, overflow="ellipsis")
+    t.add_column("dead", style="muted", max_width=18, overflow="ellipsis")
+    t.add_column("try-next", style="muted", max_width=24, overflow="ellipsis")
     for r in rows:
         t.add_row(
             r.handle,

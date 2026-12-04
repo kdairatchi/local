@@ -101,6 +101,23 @@ def _parse_ts(iso: str) -> float | None:
         return None
 
 
+import re
+
+# Handles that reach this function are supposed to be short slugs like
+# `mapbox`, `arena-net`, `patchstack.com`. Anything with braces, quotes,
+# equals signs, newlines, URL schemes, JSON delimiters, or stretching
+# past 64 chars is a bad write upstream — drop it instead of surfacing
+# it as a hunt target. "local" is a legit sentinel used by the pilot-
+# less /finding default, so it is filtered elsewhere, not here.
+_HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+
+def _is_sane_handle(h: str) -> bool:
+    if not h or h == "local":
+        return False
+    return bool(_HANDLE_RE.match(h))
+
+
 def rank() -> list[TargetScore]:
     """Return handles ranked by score (desc). Empty list if the journal is
     empty and we cannot read bbcli target recommend either."""
@@ -112,7 +129,12 @@ def rank() -> list[TargetScore]:
     by_target: dict[str, list[dict]] = {}
     for e in entries:
         tgt = str(e.get("target", "")).strip().lower()
-        if not tgt or tgt == "local":  # 'local' is the autopilot-less /finding default
+        if not _is_sane_handle(tgt):
+            # Journal has some rows where the pilot or an upstream tool
+            # mistakenly wrote a GraphQL query, a URL param, or JSON
+            # payload as `target=`. Drop those from ranking — they
+            # pollute /pick and /digest with lines like
+            # `{"query":"{__typename}"}`.
             continue
         ts = _parse_ts(str(e.get("ts", "")))
         if ts is None or ts < cutoff:

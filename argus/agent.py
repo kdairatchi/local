@@ -153,6 +153,9 @@ class Agent:
         # (plan mode)" result without dispatching. Lets the model draft
         # its approach without touching the host. Toggled via /plan.
         self.plan_mode: bool = False
+        # Active campaign tag — set by /campaign and read by /capture
+        # and /smart to thread the id through the hunt.
+        self.active_campaign_id: str | None = None
         self.store = SessionStore(cfg.sessions_dir)
         # None = unknown until the first save; False once the server says unsupported.
         self.kv_enabled: bool | None = None if cfg.kv_cache else False

@@ -192,7 +192,6 @@ class LMStudioClient:
         if self.model:
             return self.model
         env = (os.environ.get("LMSTUDIO_MODEL")
-               or os.environ.get("EXO_MODEL")
                or os.environ.get("ARGUS_MODEL"))
         if env:
             self.model = env

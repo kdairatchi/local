@@ -777,35 +777,16 @@ def test_cvss_and_searxng_tools_registered():
 
 
 # ---------------------------------------------------------------------------
-# exo backend wiring
+# backend tuple contents
 # ---------------------------------------------------------------------------
 
-def test_exo_backend_in_backends_tuple():
+def test_backends_tuple_is_llama_and_lmstudio():
+    """Only two LLM backends. exo-explore was removed in favor of the
+    ego-browser tool — ego-lite is a browser-automation harness, not
+    an LLM provider; the name collision tripped the earlier wiring."""
     from argus.config import BACKENDS, DEFAULT_URLS
-    assert "exo" in BACKENDS
-    assert "exo" in DEFAULT_URLS
-    assert DEFAULT_URLS["exo"].endswith(":52415")
-
-
-def test_exo_backend_auto_swaps_url(tmp_path, monkeypatch):
-    """When the user is on exo backend but left server_url at the llama
-    default, load_config swaps to the exo URL."""
-    import os
-    from argus.config import load_config, DEFAULT_URLS
-    config_file = tmp_path / "config.toml"
-    config_file.write_text(f'backend = "exo"\nserver_url = "{DEFAULT_URLS["llama"]}"\n')
-    monkeypatch.delenv("ARGUS_SERVER_URL", raising=False)
-    cfg = load_config(config_file)
-    assert cfg.server_url == DEFAULT_URLS["exo"]
-
-
-def test_exo_backend_respects_explicit_url(tmp_path, monkeypatch):
-    from argus.config import load_config
-    config_file = tmp_path / "config.toml"
-    config_file.write_text('backend = "exo"\nserver_url = "http://remote-exo:12345"\n')
-    monkeypatch.delenv("ARGUS_SERVER_URL", raising=False)
-    cfg = load_config(config_file)
-    assert cfg.server_url == "http://remote-exo:12345"
+    assert BACKENDS == ("llama", "lmstudio")
+    assert set(DEFAULT_URLS) == {"llama", "lmstudio"}
 
 
 # ---------------------------------------------------------------------------
@@ -1879,6 +1860,7 @@ def test_vulnx_and_searchsploit_tools_registered():
     tools = all_tools()
     assert "vulnx" in tools
     assert "searchsploit" in tools
+    assert "ego_browser" in tools
     # Schema sanity
     v = tools["vulnx"]
     assert "mode" in v.parameters["properties"]

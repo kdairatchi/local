@@ -20,7 +20,7 @@
 
 | Argus (upstream) | sift (this fork) |
 |---|---|
-| llama.cpp only | **llama · lmstudio · exo** (auto-detect, auto-swap URL) |
+| llama.cpp only | **llama · lmstudio** (auto-detect, auto-swap URL) |
 | Coding agent | **Coding + pentest** (switchable profile, workflow-aware) |
 | No workspace integration | **bbcli-mode** · shared v2 journal · scope snapshots · pilot campaigns |
 | Pure REPL | REPL **plus** 9 MCP stdio tools (Claude Code / Desktop can drive it) |
@@ -64,11 +64,9 @@ Pick one. `sift` auto-detects the reachable one and swaps the server URL to matc
 |---|---|---|
 | llama.cpp | `http://localhost:8010` | [github.com/ggerganov/llama.cpp](https://github.com/ggerganov/llama.cpp) |
 | LM Studio | `http://localhost:1234` | [lmstudio.ai](https://lmstudio.ai) (OpenAI-compat endpoint) |
-| exo | `http://localhost:52415` | `pip install exo` then `exo run` |
 
 ```bash
-ARGUS_BACKEND=lmstudio sift        # or
-ARGUS_BACKEND=exo sift
+ARGUS_BACKEND=lmstudio sift
 ```
 
 Run `/doctor` inside the REPL to see which backends are reachable right now.
@@ -175,20 +173,23 @@ The server exposes:
 
 Tool names stay `argus_*` for back-compat with existing Claude Code configs.
 
-## AI-callable tools (20)
+## AI-callable tools (21)
 
 `sift`'s REPL agent can call these directly:
 
 ```
 Workspace      bbcli · rscan · searxng · vulnx · searchsploit · bbcli_last_output
+Browser        ego_browser   — Chromium automation via the ego lite harness
 Hunt cycle     cvss_calc
 Files          read_file · write_file · edit_file · list_dir · glob · grep
 Session        finding · coverage · track · load_skill · remember
 Shell          bash · read_output
 ```
 
-Including **vulnx** (ProjectDiscovery vuln intel) and **searchsploit** (offline ExploitDB) —
-a CVE lookup can now be followed by a PoC check in two tool calls.
+Including **vulnx** (ProjectDiscovery vuln intel), **searchsploit** (offline ExploitDB),
+and **ego_browser** — the AI writes a JS snippet, ego lite runs it on the live page in one
+pass: `await page.fill('#q', payload); await page.click('submit'); await page.info()`.
+A CVE lookup → PoC → live confirmation in three tool calls.
 
 ## bbcli integration
 

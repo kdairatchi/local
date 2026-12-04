@@ -28,7 +28,7 @@ ENV_MAP = {
     "ARGUS_MODE": "mode",
 }
 
-BACKENDS = ("llama", "lmstudio", "exo")
+BACKENDS = ("llama", "lmstudio")
 MODES = ("ai", "bbcli")
 
 # Per-backend defaults for server_url when the user has not set one. We keep
@@ -37,9 +37,6 @@ MODES = ("ai", "bbcli")
 DEFAULT_URLS = {
     "llama":    "http://localhost:8010",
     "lmstudio": "http://localhost:1234",
-    # exo-explore/exo exposes an OpenAI-compatible endpoint on :52415 by
-    # default. Same JSON shape as LM Studio so argus reuses the client.
-    "exo":      "http://localhost:52415",
 }
 
 
@@ -185,7 +182,7 @@ def load_config(path: Path | None = None) -> Config:
     # Auto-swap server_url only if the user left it at the llama default.
     # A user who explicitly set an llama URL while on lmstudio gets an
     # explanatory error elsewhere (health check will fail), not a silent swap.
-    if cfg.backend in ("lmstudio", "exo") and cfg.server_url == default_llama_url:
+    if cfg.backend == "lmstudio" and cfg.server_url == default_llama_url:
         cfg.server_url = DEFAULT_URLS[cfg.backend]
     from argus.profiles import PROFILES
     if cfg.profile not in PROFILES:

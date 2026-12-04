@@ -1428,8 +1428,7 @@ def _handle_cost(agent: Agent, console: Console) -> None:
     backend_t.add_column("ok", style="muted")
     backend_t.add_column("rtt (ms)", style="muted", justify="right")
     for name, url in [("llama",    "http://localhost:8010"),
-                       ("lmstudio", "http://localhost:1234/v1/models"),
-                       ("exo",      "http://localhost:52415/v1/models")]:
+                       ("lmstudio", "http://localhost:1234/v1/models")]:
         t0 = time.time()
         try:
             with httpx.Client(timeout=1.5) as c:
@@ -2738,8 +2737,8 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
         f"{agent.cfg.backend} · {agent.cfg.server_url}"
         + (f" · {err_detail}" if err_detail else ""))
 
-    # LM Studio / exo model pick (both use OpenAI-compat client)
-    if agent.cfg.backend in ("lmstudio", "exo"):
+    # LM Studio model pick
+    if agent.cfg.backend == "lmstudio":
         model = getattr(agent.client, "model", None)
         row(OK if model else WARN, "model",
             model or "(backend-pinned, no explicit model set)")
@@ -2747,8 +2746,7 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
     # Also probe the backends we are not currently using — useful for
     # "which backend should I switch to" at a glance.
     for other_backend, default_url in [("llama", "http://localhost:8010"),
-                                        ("lmstudio", "http://localhost:1234"),
-                                        ("exo", "http://localhost:52415")]:
+                                        ("lmstudio", "http://localhost:1234")]:
         if other_backend == agent.cfg.backend:
             continue
         try:
@@ -3380,53 +3378,35 @@ def main() -> None:
         sys.exit(0 if res.clean else 1)
 
     def _build_client(backend: str, url: str, api_key: str | None):
-        from argus.config import DEFAULT_URLS
         if backend == "lmstudio":
             return LMStudioClient(url, api_key=api_key), (
                 f"LM Studio is not reachable at {url} — open the GUI and load a model")
-        if backend == "exo":
-            return LMStudioClient(url, api_key=api_key or "exo"), (
-                f"exo is not reachable at {url} — run `exo run` in another terminal, "
-                f"or set ARGUS_SERVER_URL to a remote exo peer")
         return LlamaClient(url), (
             f"llama-server is not reachable at {url} — "
             f"start one with `llama-server -m <model>` or switch backends "
-            f"(ARGUS_BACKEND=lmstudio|exo)")
+            f"(ARGUS_BACKEND=lmstudio)")
 
     client, unreachable = _build_client(cfg.backend, cfg.server_url, cfg.api_key)
     if not client.health():
-        # Auto-fall-through: probe the other two backends at their default URLs.
-        # If exactly one is reachable, switch to it automatically with a clear
-        # notice instead of dying on cold-start.
+        # Auto-fall-through: probe the other backend at its default URL.
+        # If reachable, switch over with a clear notice instead of dying
+        # on cold-start.
         from argus.config import DEFAULT_URLS as _DEF
-        alternatives = []
-        for other in ("llama", "lmstudio", "exo"):
-            if other == cfg.backend:
-                continue
-            probe_url = _DEF[other]
-            probe_client, _ = _build_client(other, probe_url, cfg.api_key)
-            if probe_client.health():
-                alternatives.append((other, probe_url, probe_client))
-        if len(alternatives) == 1:
-            new_backend, new_url, new_client = alternatives[0]
+        other = "lmstudio" if cfg.backend == "llama" else "llama"
+        other_url = _DEF[other]
+        probe_client, _ = _build_client(other, other_url, cfg.api_key)
+        if probe_client.health():
             console.print(f"[muted]{unreachable}[/]")
-            console.print(f"[ok]Auto-switched to [accent]{new_backend}[/] [ok]at "
-                          f"[accent]{new_url}[/][/] [muted](only reachable backend)[/]")
-            cfg.backend = new_backend
-            cfg.server_url = new_url
-            client = new_client
-        elif len(alternatives) >= 2:
-            console.print(f"[err]{unreachable}[/]")
-            console.print(f"[muted]Reachable backends you can switch to:[/]")
-            for name, url, _ in alternatives:
-                console.print(f"  [accent]ARGUS_BACKEND={name}[/] [muted]({url})[/]")
-            sys.exit(1)
+            console.print(f"[ok]Auto-switched to [accent]{other}[/] [ok]at "
+                          f"[accent]{other_url}[/][/] [muted](reachable)[/]")
+            cfg.backend = other
+            cfg.server_url = other_url
+            client = probe_client
         else:
             console.print(f"[err]{unreachable}[/]")
-            console.print("[muted]No other backends reachable either. Options:[/]")
+            console.print("[muted]Neither backend reachable. Options:[/]")
             console.print("  [muted]• llama.cpp:[/] [accent]llama-server -m <model.gguf>[/]")
             console.print("  [muted]• LM Studio:[/] [accent]open GUI, load a model[/]")
-            console.print("  [muted]• exo:[/]      [accent]exo run[/]")
             sys.exit(1)
     props = client.props()
     n_ctx = props.get("default_generation_settings", {}).get("n_ctx", 0)

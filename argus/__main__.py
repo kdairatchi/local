@@ -90,7 +90,7 @@ COMMANDS = {
     "effort": f"show or set reasoning effort ({', '.join(EFFORT_LEVELS)})",
     "context": "show context usage",
     "compact": "summarize and restart the context now",
-    "skills": "list skills",
+    "skills": "list skills grouped by source dir: /skills  ·  /skills --verbose  (surfaces subdirs without SKILL.md)  ·  /skills --source <substring>  — shows ~/.agents/skills, ~/.claude/skills, bundled separately with override counts",
     "memory": "list saved memories",
     "findings": "show the engagement's coverage checklist and findings",
     "report": "write a findings report: /report [path] (default ./argus-report-<id>.md)",
@@ -4361,12 +4361,73 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
             agent.compact()
             agent.save()
     elif cmd == "skills":
+        import shlex
+        try:
+            tokens = shlex.split(arg) if arg else []
+        except ValueError:
+            tokens = []
+        verbose = "--verbose" in tokens or "-v" in tokens
+        source_filter = ""
+        i = 0
+        while i < len(tokens):
+            if tokens[i] == "--source" and i + 1 < len(tokens):
+                source_filter = tokens[i + 1].lower(); i += 2; continue
+            i += 1
         skills = agent.skills.all()
-        for s in skills:
-            desc = s.description if len(s.description) < 100 else s.description[:99] + "…"
-            console.print(f"  [accent]{s.name}[/] [muted]— {desc}[/]")
         if not skills:
-            console.print("  [muted]No skills. Add skills/<name>/SKILL.md or ~/.argus/skills/<name>/SKILL.md[/]")
+            console.print("  [muted]No skills. Add skills/<name>/SKILL.md "
+                           "or ~/.argus/skills/<name>/SKILL.md[/]")
+        else:
+            # Group by source_root so .agents vs .claude vs bundled is visible.
+            from collections import defaultdict
+            by_src: dict[str, list] = defaultdict(list)
+            for s in skills:
+                root = str(s.source_root) if s.source_root else "unknown"
+                by_src[root].append(s)
+            stats = {str(st.root): st for st in agent.skills.stats()}
+            total = len(skills)
+            console.print(f"  [muted]{total} skill(s) loaded from "
+                           f"{len(by_src)} source(s)[/]")
+            # Preserve the configured order rather than alphabetical.
+            seen: set[str] = set()
+            ordered_srcs = []
+            for st in agent.skills.stats():
+                k = str(st.root)
+                if k in by_src and k not in seen:
+                    ordered_srcs.append(k); seen.add(k)
+            for src in ordered_srcs + [k for k in by_src if k not in seen]:
+                if source_filter and source_filter not in src.lower():
+                    continue
+                rows = by_src[src]
+                st = stats.get(src)
+                short = src.replace(str(Path.home()), "~")
+                extra = ""
+                if st and st.overridden:
+                    extra = (f" [muted]· {st.overridden} overridden by "
+                              "an earlier-winning dir[/]")
+                console.print(f"  [accent]{short}[/] "
+                               f"[muted]({len(rows)} skill(s))[/]{extra}")
+                for s in rows:
+                    desc = s.description if len(s.description) < 100 else s.description[:99] + "…"
+                    console.print(f"    [accent]{s.name}[/] "
+                                   f"[muted]— {desc}[/]")
+            if verbose:
+                # Surface disk-level issues: missing SKILL.md files.
+                any_missing = False
+                for st in agent.skills.stats():
+                    if st.exists and st.missing_skill_md:
+                        if not any_missing:
+                            console.print()
+                            any_missing = True
+                        short = str(st.root).replace(str(Path.home()), "~")
+                        console.print(f"  [err]{short}[/] [muted]— "
+                                       f"{len(st.missing_skill_md)} subdir(s) "
+                                       f"without SKILL.md:[/]")
+                        for name in st.missing_skill_md:
+                            console.print(f"    [muted]{name}[/]")
+                    if not st.exists:
+                        short = str(st.root).replace(str(Path.home()), "~")
+                        console.print(f"  [muted]{short} — not present[/]")
     elif cmd == "memory":
         entries = agent.memory.entries()
         for name, desc in entries:

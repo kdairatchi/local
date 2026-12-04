@@ -391,7 +391,7 @@ def test_mcp_tools_list_shape():
     assert names == {"argus_digest", "argus_pick", "argus_retro",
                      "argus_journal_check", "argus_evidence_list",
                      "argus_scope_diff", "argus_lab_list",
-                     "argus_workflow_list"}
+                     "argus_workflow_list", "argus_capture"}
     for t in res["tools"]:
         assert "description" in t and "inputSchema" in t
 
@@ -1624,6 +1624,143 @@ def test_smart_override_phase_respected(tmp_path, monkeypatch):
     assert p.runtime == "llama"
     assert p.argv == ["bbcli", "brain", "hunt", "acme",
                        "--phase", "xss", "--runtime", "llama"]
+
+
+# ---------------------------------------------------------------------------
+# MCP capture write-tool
+# ---------------------------------------------------------------------------
+
+def test_mcp_capture_creates_bucket_and_journal_row(tmp_path, monkeypatch):
+    from argus import evidence
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL",
+                        tmp_path / "hunt_journal.jsonl")
+    res = _handle("tools/call", {"name": "argus_capture",
+                                   "arguments": {
+                                       "handle": "acme",
+                                       "title": "RCE in /render",
+                                       "severity": "high",
+                                       "vuln_class": "ssti",
+                                       "notes": "payload: {{7*7}} -> 49",
+                                   }})
+    body = json.loads(res["content"][0]["text"])
+    assert body["handle"] == "acme"
+    assert body["severity"] == "high"
+    assert body["vuln_class"] == "ssti"
+    assert Path(body["bucket"]).exists()
+    assert "payload" in (Path(body["bucket"]) / "notes.md").read_text()
+    rows = evidence.SHARED_JOURNAL.read_text().splitlines()
+    assert len(rows) == 1
+    r = json.loads(rows[0])
+    assert r["target"] == "acme" and r["severity"] == "high"
+
+
+def test_mcp_capture_missing_title_raises():
+    from argus.mcp_server import _handle
+    with pytest.raises(ValueError, match="title is required"):
+        _handle("tools/call", {"name": "argus_capture",
+                                 "arguments": {"handle": "acme"}})
+
+
+def test_mcp_tool_count_nine():
+    from argus.mcp_server import _handle
+    res = _handle("tools/list", {})
+    names = {t["name"] for t in res["tools"]}
+    assert names == {"argus_digest", "argus_pick", "argus_retro",
+                     "argus_journal_check", "argus_evidence_list",
+                     "argus_scope_diff", "argus_lab_list",
+                     "argus_workflow_list", "argus_capture"}
+
+
+# ---------------------------------------------------------------------------
+# AGENTS.md @-ref expansion
+# ---------------------------------------------------------------------------
+
+def test_agents_md_expands_at_refs_relative_to_file(tmp_path):
+    from argus import agents_md
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "scope.md").write_text("# Scope\n\nin: *.acme.com")
+    (root / "AGENTS.md").write_text("Always consult @scope.md before acting.")
+    files = agents_md.discover(cwd=root)
+    assert len(files) == 1
+    assert "in: *.acme.com" in files[0].body
+
+
+# ---------------------------------------------------------------------------
+# lab stop
+# ---------------------------------------------------------------------------
+
+def test_lab_pick_stop_compose_only(tmp_path, monkeypatch):
+    from argus import lab
+    d = tmp_path / "x-lab"
+    d.mkdir()
+    (d / "docker-compose.yml").write_text("")
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    l = lab.discover()[0]
+    picked = lab.pick_stop(l)
+    assert picked is not None
+    entry, cmd = picked
+    assert entry == "docker-compose.yml"
+    assert cmd == ["docker", "compose", "down"]
+
+
+def test_lab_pick_stop_none_for_makefile_lab(tmp_path, monkeypatch):
+    from argus import lab
+    d = tmp_path / "x-lab"
+    d.mkdir()
+    (d / "Makefile").write_text("")
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    l = lab.discover()[0]
+    assert lab.pick_stop(l) is None
+
+
+# ---------------------------------------------------------------------------
+# /share dossier evidence section
+# ---------------------------------------------------------------------------
+
+def test_share_body_includes_evidence_section(tmp_path, monkeypatch):
+    from argus import session_export, evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL", tmp_path / "j.jsonl")
+    f = evidence.create_bucket("acme", severity="high",
+                                vuln_class="ssti", title="SSTI PoC")
+    evidence.capture(f, "notes.md", "see payload")
+    journal = tmp_path / "wf.jsonl"
+    _write(journal, ts=_iso(), target="acme", severity="high",
+           vuln_class="ssti", technique="brain:claude", action="finding")
+    md = session_export.build(
+        session_id="s1", title="t", created_ts=0.0,
+        mode="ai", backend="llama", profile="coding",
+        system_prompt="...", messages=[],
+        journal_path=journal,
+    )
+    assert "## Evidence buckets" in md
+    assert "SSTI PoC" in md
+    assert f.finding_id in md
+
+
+# ---------------------------------------------------------------------------
+# argus-journal capture subcommand
+# ---------------------------------------------------------------------------
+
+def test_journal_cli_capture_creates_bucket(tmp_path, monkeypatch, capsys):
+    from argus import evidence, journal_cli
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL", tmp_path / "j.jsonl")
+    code = journal_cli.main([
+        "capture", "acme",
+        "--title", "SSTI",
+        "--severity", "high",
+        "--vuln-class", "ssti",
+        "--notes", "x",
+    ])
+    assert code == 0
+    body = json.loads(capsys.readouterr().out)
+    assert body["handle"] == "acme"
+    assert body["severity"] == "high"
+    assert Path(body["bucket"]).exists()
 
 
 # ---------------------------------------------------------------------------

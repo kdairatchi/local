@@ -117,6 +117,7 @@ def build(session_id: str, title: str, created_ts: float, mode: str,
         from argus.autopilot import SHARED_JOURNAL as _j
         journal_path = _j
     entries = _journal_slice(created_ts, time.time(), journal_path)
+    handles_this_session: set[str] = set()
     if entries:
         body.append(f"## Journal slice during this session ({len(entries)} entries)")
         body.append("")
@@ -126,12 +127,40 @@ def build(session_id: str, title: str, created_ts: float, mode: str,
             sev = e.get("severity", "")
             vc = e.get("vuln_class", "")
             sev_vc = f"{sev}/{vc}" if sev or vc else ""
-            body.append(f"| {e.get('ts', '')} | {e.get('target', '')} | "
+            tgt = e.get("target", "")
+            if tgt:
+                handles_this_session.add(tgt)
+            body.append(f"| {e.get('ts', '')} | {tgt} | "
                         f"{e.get('action', '')} | {e.get('technique', '')} | "
                         f"{sev_vc} |")
         if len(entries) > 50:
             body.append(f"\n_({len(entries) - 50} more entries omitted.)_")
         body.append("")
+
+    # Evidence buckets: handles touched by the journal slice. Lists each
+    # bucket's files + path so a reader can grab the HARs, screenshots,
+    # PoCs in a follow-up.
+    if handles_this_session:
+        try:
+            from argus import evidence
+            evid_rows: list[tuple[str, dict]] = []
+            for h in sorted(handles_this_session):
+                for b in evidence.list_for_handle(h):
+                    evid_rows.append((h, b))
+            if evid_rows:
+                body.append(f"## Evidence buckets ({len(evid_rows)})")
+                body.append("")
+                body.append("| handle | finding | severity | vuln_class | "
+                            "title | bucket · files |")
+                body.append("|---|---|---|---|---|---|")
+                for h, b in evid_rows[:30]:
+                    files = ", ".join(f"`{n}`" for n in b.get("_files", [])[:6])
+                    body.append(f"| {h} | `{b.get('finding_id', '')}` | "
+                                f"{b.get('severity', '')} | {b.get('vuln_class', '')} | "
+                                f"{b.get('title', '')} | `{b.get('_bucket', '')}` — {files} |")
+                body.append("")
+        except Exception:
+            pass
 
     body.append("## Conversation")
     body.append("")

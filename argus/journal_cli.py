@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 
 def _cmd_digest(args: argparse.Namespace) -> int:
@@ -108,6 +109,27 @@ def _cmd_mcp(args: argparse.Namespace) -> int:
     return serve()
 
 
+def _cmd_capture(args: argparse.Namespace) -> int:
+    """Shell parity for /capture — record a finding from a script."""
+    from argus import evidence
+    f = evidence.create_bucket(args.handle, severity=args.severity,
+                                vuln_class=args.vuln_class, title=args.title)
+    if args.notes:
+        evidence.capture(f, "notes.md", args.notes)
+    if args.har and Path(args.har).exists():
+        evidence.capture(f, "request.har", Path(args.har).read_bytes())
+    out = {
+        "finding_id": f.finding_id,
+        "bucket": str(f.bucket()),
+        "handle": args.handle,
+        "severity": args.severity,
+        "vuln_class": args.vuln_class,
+        "title": args.title,
+    }
+    print(json.dumps(out, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="argus-journal",
@@ -144,6 +166,19 @@ def main(argv: list[str] | None = None) -> int:
 
     sp = sub.add_parser("mcp", help="run stdio MCP server")
     sp.set_defaults(fn=_cmd_mcp)
+
+    sp = sub.add_parser("capture",
+                         help="record a finding + evidence bucket from the shell")
+    sp.add_argument("handle")
+    sp.add_argument("--title", required=True)
+    sp.add_argument("--severity", default="medium",
+                     choices=("critical", "high", "medium", "low", "info"))
+    sp.add_argument("--vuln-class", dest="vuln_class", default="")
+    sp.add_argument("--har", default="",
+                     help="path to a HAR file to inline as request.har")
+    sp.add_argument("--notes", default="",
+                     help="freeform notes to drop into notes.md")
+    sp.set_defaults(fn=_cmd_capture)
 
     args = ap.parse_args(argv)
     return args.fn(args)

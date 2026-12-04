@@ -43,6 +43,22 @@ LAUNCH_COMMANDS = {
     "Makefile": ["make"],
     "Taskfile.yml": ["task"],
 }
+# Mirror of LAUNCH_COMMANDS for /lab stop. Only docker-compose has a
+# clean teardown we can trust; make and task labs vary too much.
+STOP_COMMANDS = {
+    "docker-compose.yml": ["docker", "compose", "down"],
+    "docker-compose.yaml": ["docker", "compose", "down"],
+    "compose.yaml": ["docker", "compose", "down"],
+}
+
+
+def pick_stop(lab: "Lab") -> tuple[str, list[str]] | None:
+    """Return (entry, argv) for a clean stop, or None if no teardown
+    the operator can rely on is available."""
+    for name in SAFE_ENTRY_POINTS:
+        if name in STOP_COMMANDS and name in lab.entry_points:
+            return name, STOP_COMMANDS[name]
+    return None
 
 
 @dataclass

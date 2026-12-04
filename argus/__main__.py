@@ -62,7 +62,8 @@ COMMANDS = {
     "chain": "chain candidates from a proven finding: /chain <handle> <finding>  (passthrough to bbcli)",
     "replay": "replay a captured request: /replay <request-id>  (passthrough to bbcli)",
     "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
-    "lab": "list, inspect, or launch local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  (safe-entry allowlist)",
+    "lab": "list, inspect, launch, or stop local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  ·  /lab stop <name>  (safe-entry allowlist)",
+    "import": "drop a HAR from Caido/Burp/DevTools into an evidence bucket: /import <har-path> [--handle H] [--title \"…\"] [--sev H|M|L] [--vc <class>]",
     "plan": "plan mode — tool calls return stub results so the model drafts without executing: /plan [on|off]",
     "cost": "transparency meter: tokens, turns, tool calls, elapsed for this session",
     "review": "adversarial self-review of the last assistant turn: /review [additional-focus]",
@@ -908,6 +909,86 @@ def _handle_capture(agent: Agent, arg: str, console: Console) -> None:
         console.print(f"  [muted]Attached to campaign [accent]{campaign_id}[/][/]")
 
 
+def _handle_import(agent: Agent, arg: str, console: Console) -> None:
+    """/import <har-path> [--handle H] [--title "…"] [--sev H|M|L] [--vc <class>]
+
+    Drop a HAR from Caido/Burp/DevTools onto argus. Auto-fills:
+      - handle: first URL's hostname (strip leading `www.`)
+      - title:  "{method} {url_path}" of the first entry
+      - severity: medium (override with --sev)
+    Builds an evidence bucket, copies the HAR in, mirrors the row to
+    the journal. One-shot companion to /capture for the common path:
+    "I have a request, give me a bucket."
+    """
+    import shlex
+    from urllib.parse import urlparse
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /import <har-path> [--handle H] "
+                      "[--title \"…\"] [--sev H|M|L] [--vc <class>][/]")
+        return
+    har_path = Path(tokens[0]).expanduser()
+    if not har_path.exists():
+        console.print(f"  [err]HAR not found: {har_path}[/]")
+        return
+    handle = None
+    title = None
+    severity = "medium"
+    vuln_class = ""
+    i = 1
+    sev_map = {"H": "high", "M": "medium", "L": "low",
+                "C": "critical", "I": "info"}
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--handle" and i + 1 < len(tokens):
+            handle = tokens[i + 1]; i += 2; continue
+        if t == "--title" and i + 1 < len(tokens):
+            title = tokens[i + 1]; i += 2; continue
+        if t in ("--sev", "--severity") and i + 1 < len(tokens):
+            severity = sev_map.get(tokens[i + 1].upper(),
+                                    tokens[i + 1].lower())
+            i += 2; continue
+        if t in ("--vc", "--vuln-class") and i + 1 < len(tokens):
+            vuln_class = tokens[i + 1]; i += 2; continue
+        console.print(f"  [err]Unknown /import arg: {t}[/]")
+        return
+    # Pick handle + title from the first HAR entry if not supplied.
+    try:
+        har_data = json.loads(har_path.read_text(errors="replace"))
+        entries = har_data.get("log", {}).get("entries", []) or []
+    except Exception as e:
+        console.print(f"  [err]Could not parse HAR: {e}[/]")
+        return
+    if not entries:
+        console.print("  [err]HAR has no entries[/]")
+        return
+    first = entries[0]
+    first_req = first.get("request", {})
+    first_url = first_req.get("url", "")
+    parsed = urlparse(first_url)
+    if handle is None:
+        host = parsed.hostname or "unknown"
+        if host.startswith("www."):
+            host = host[4:]
+        handle = host
+    if title is None:
+        title = f"{first_req.get('method', 'GET')} {parsed.path or '/'}"
+    from argus import evidence
+    f = evidence.create_bucket(handle, severity=severity,
+                                vuln_class=vuln_class, title=title)
+    evidence.capture(f, "request.har", har_path.read_bytes())
+    console.print(f"  [ok]Imported[/] {f.finding_id} "
+                  f"[muted]({severity} · {vuln_class or '—'})[/]")
+    console.print(f"  [muted]Handle:[/] {handle}  [muted]Title:[/] {title}")
+    console.print(f"  [muted]Bucket:[/] {f.bucket()}")
+    console.print(f"  [muted]Entries in HAR:[/] {len(entries)} "
+                  "[muted](/retest <handle> {} to replay)[/]".format(f.finding_id))
+
+
 def _handle_dashboard(arg: str, console: Console) -> None:
     """/dashboard — one-screen view of every handle argus has touched.
 
@@ -1135,6 +1216,28 @@ def _handle_cost(agent: Agent, console: Console) -> None:
     t.add_row("tool calls", str(tool_calls))
     t.add_row("pending tokens (approx)", f"{pending:,}")
     console.print(Padding(t, (0, 0, 0, 2)))
+
+    # Backend probes — reachability + round-trip at a glance so the
+    # operator can see whether a cheaper backend is ready to switch to.
+    backend_t = Table(box=None, padding=(0, 2), title="[muted]backend probes[/]")
+    backend_t.add_column("backend", style="accent")
+    backend_t.add_column("url", style="muted")
+    backend_t.add_column("ok", style="muted")
+    backend_t.add_column("rtt (ms)", style="muted", justify="right")
+    for name, url in [("llama",    "http://localhost:8010"),
+                       ("lmstudio", "http://localhost:1234/v1/models"),
+                       ("exo",      "http://localhost:52415/v1/models")]:
+        t0 = time.time()
+        try:
+            with httpx.Client(timeout=1.5) as c:
+                r = c.get(url)
+                ok = r.status_code < 500
+            ms = int((time.time() - t0) * 1000)
+            backend_t.add_row(name, url,
+                              "[ok]✓[/]" if ok else "[err]✗[/]", str(ms))
+        except Exception:
+            backend_t.add_row(name, url, "[err]✗[/]", "—")
+    console.print(Padding(backend_t, (0, 0, 0, 2)))
     console.print("  [muted]Local backends: zero dollar cost. Remote API "
                   "rate cards aren't wired here — set them per-backend if "
                   "you want a $ figure.[/]")
@@ -1201,6 +1304,34 @@ def _handle_lab(arg: str, console: Console) -> None:
             entries = ", ".join(l.entry_points[:4]) or "—"
             t.add_row(l.name, entries, str(l.path))
         console.print(Padding(t, (0, 0, 0, 2)))
+        return
+
+    if tokens[0] == "stop":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /lab stop <name>[/]")
+            return
+        name = tokens[1]
+        l = lab_mod.find(name)
+        if l is None:
+            console.print(f"  [err]No lab matches {name!r}[/]")
+            return
+        picked = lab_mod.pick_stop(l)
+        if picked is None:
+            console.print(f"  [err]No safe teardown for {l.name} — only "
+                          "docker-compose labs have one.[/]")
+            return
+        entry, cmd = picked
+        console.print(f"  [muted]Lab:[/] [accent]{l.name}[/]  "
+                      f"[muted]({l.path})[/]")
+        console.print(f"  [muted]Entry:[/] [accent]{entry}[/]  "
+                      f"[muted]→[/] [accent]{' '.join(cmd)}[/]")
+        try:
+            p = subprocess.run(cmd, cwd=str(l.path), check=False)
+        except FileNotFoundError:
+            console.print(f"  [err]{cmd[0]} not on PATH[/]")
+            return
+        marker = "ok" if p.returncode == 0 else "err"
+        console.print(f"  [{marker}]{entry} stop exit={p.returncode}[/]")
         return
 
     if tokens[0] == "run":
@@ -2773,6 +2904,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_dashboard(arg, console)
     elif cmd == "smart":
         _handle_smart(agent, arg, console)
+    elif cmd == "import":
+        _handle_import(agent, arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")

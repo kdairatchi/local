@@ -37,6 +37,16 @@ def _read_with_cap(p: Path, cap: int = MAX_BYTES_PER_FILE) -> AgentsFile:
         data = p.read_text(errors="replace")
     except OSError:
         return AgentsFile(path=p, body="")
+    # Inline @file refs relative to the AGENTS.md file's own dir, so a
+    # project policy that says "always consult @scope.md" gets the file
+    # contents in the system prompt instead of just the pointer. Capped
+    # in at_refs by MAX_BYTES_PER_REF; the overall cap on this file is
+    # still MAX_BYTES_PER_FILE.
+    try:
+        from argus.at_refs import expand as _expand
+        data, _resolved = _expand(data, cwd=p.parent)
+    except Exception:
+        pass
     truncated = False
     if len(data.encode("utf-8")) > cap:
         data = data[: cap]

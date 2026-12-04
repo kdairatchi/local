@@ -158,6 +158,43 @@ def _tool_lab_list(args: dict) -> dict:
                          "text": json.dumps(body, indent=2)}]}
 
 
+def _tool_capture(args: dict) -> dict:
+    """Write path — create an evidence bucket + mirror to the journal.
+
+    The only MCP tool that mutates state. Mirrors /capture's slash shape
+    so an agent on the other side of stdio can record a finding without
+    needing a terminal session. Returns the bucket path + finding id.
+    """
+    from argus import evidence
+    handle = args.get("handle")
+    title = args.get("title")
+    if not handle or not isinstance(handle, str):
+        raise ValueError("handle is required (string)")
+    if not title or not isinstance(title, str):
+        raise ValueError("title is required (string)")
+    severity = args.get("severity") or "medium"
+    vuln_class = args.get("vuln_class") or ""
+    f = evidence.create_bucket(handle, severity=severity,
+                                vuln_class=vuln_class, title=title)
+    notes = args.get("notes") or ""
+    if notes:
+        evidence.capture(f, "notes.md", notes)
+    har = args.get("har_payload") or ""
+    if har:
+        evidence.capture(f, "request.har", har)
+    body = {
+        "finding_id": f.finding_id,
+        "bucket": str(f.bucket()),
+        "handle": handle,
+        "severity": severity,
+        "vuln_class": vuln_class,
+        "title": title,
+        "journal_mirrored": True,
+    }
+    return {"content": [{"type": "text",
+                         "text": json.dumps(body, indent=2)}]}
+
+
 def _tool_workflow_list(args: dict) -> dict:
     """List workflow files installed under ~/.argus/workflows/."""
     from argus import workflow as wf_mod
@@ -286,6 +323,32 @@ TOOLS = {
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": False,
+            },
+        },
+    },
+    "argus_capture": {
+        "fn": _tool_capture,
+        "schema": {
+            "description": "Create an evidence bucket for a finding + "
+                           "mirror a journal row. Only MCP write-tool. "
+                           "Pass handle + title (required), severity "
+                           "(critical|high|medium|low|info, default "
+                           "medium), vuln_class, optional notes text "
+                           "and har_payload (raw HAR string). Returns "
+                           "the bucket path + finding id so follow-up "
+                           "uploads can target the same bucket.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "handle": {"type": "string"},
+                    "title": {"type": "string"},
+                    "severity": {"type": "string"},
+                    "vuln_class": {"type": "string"},
+                    "notes": {"type": "string"},
+                    "har_payload": {"type": "string"},
+                },
+                "required": ["handle", "title"],
                 "additionalProperties": False,
             },
         },

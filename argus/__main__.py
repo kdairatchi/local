@@ -48,7 +48,7 @@ COMMANDS = {
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "prompts": "named prompt templates: /prompts  ·  /prompts show|save|use|delete <name>  ·  /prompts install  — saved attack-methodology prompts with {{var}} templating",
-    "phases": "hunt phase catalog: /phases  ·  /phases <name>  ·  /phases --category <cat>  — recon / audit / exploit / finalize with impact-floor + auth signaling",
+    "phases": "hunt phase catalog: /phases  ·  /phases <name>  ·  /phases --category <cat>  ·  /phases --with-tools  — recon / audit / exploit / finalize with impact-floor + auth signaling; deep view lists ~/tools mapped to the phase",
     "oob": "out-of-band channel for blind SSRF/RCE/XSS: /oob start [--count N]  ·  /oob status  ·  /oob hits [sid]  ·  /oob stop <sid>  — wraps interactsh-client, hits stored at ~/.argus/oob/<sid>/",
     "fzf": "interactive picker (requires fzf): /fzf target | prompt | phase  — pipes the matching list through fzf and runs the deep view on the selection",
     "rce": "classify gf-rce URLs by sub-class: /rce classify <handle> [--probes]  ·  /rce probe <url>  — cgi-cmd-inj / server-eval / command-injection / deserialization / template-inject / ssrf-adjacent, probes substitute a live /oob payload",
@@ -2159,12 +2159,15 @@ def _handle_phases(arg: str, console: Console) -> None:
     # Flag parse
     only_category = ""
     name_query = ""
+    with_tools = False
     i = 0
     while i < len(tokens):
         t = tokens[i]
         if t == "--category" and i + 1 < len(tokens):
             only_category = tokens[i + 1].strip().lower()
             i += 2; continue
+        if t == "--with-tools":
+            with_tools = True; i += 1; continue
         if t.startswith("--"):
             console.print(f"  [err]Unknown /phases flag: {t}[/]")
             return
@@ -2199,10 +2202,35 @@ def _handle_phases(arg: str, console: Console) -> None:
         console.print(f"  [muted]bbcli:[/] "
                        f"[accent]bbcli brain hunt <handle> --phase "
                        f"{p.name}[/]")
+        # Tools in ~/tools mapped to this phase (if any). Cross-wires
+        # /phases with the /tools inventory so operator sees what's
+        # actually available on disk for this step.
+        try:
+            from argus import tool_audit
+            a = tool_audit.audit()
+            if not a.missing:
+                tools_here = a.by_phase.get(p.name, [])
+                if tools_here:
+                    names = ", ".join(t.name for t in tools_here)
+                    console.print(f"  [muted]~/tools mapped:[/] "
+                                   f"[accent]{len(tools_here)}[/] "
+                                   f"[muted]— {names}[/]")
+                else:
+                    console.print(f"  [muted]~/tools mapped:[/] "
+                                   f"[muted]none — sift-native or "
+                                   f"handled via another phase's tools[/]")
+        except Exception:
+            pass
         return
 
-    # List by category.
+    # List by category. Optional --with-tools column from tool_audit.
     buckets = phases_mod.by_category()
+    tool_counts: dict[str, int] = {}
+    if with_tools:
+        from argus import tool_audit
+        a = tool_audit.audit()
+        if not a.missing:
+            tool_counts = {k: len(v) for k, v in a.by_phase.items()}
     for cat in phases_mod.CATEGORY_ORDER:
         if only_category and cat != only_category:
             continue
@@ -2215,16 +2243,24 @@ def _handle_phases(arg: str, console: Console) -> None:
         t.add_column("phase", style="accent", max_width=16, overflow="ellipsis")
         t.add_column("produces", style="muted", width=8)
         t.add_column("auth", style="muted", width=5)
-        t.add_column("summary", style="muted", max_width=72, overflow="ellipsis")
+        if with_tools:
+            t.add_column("tools", style="muted", width=6, justify="right")
+        t.add_column("summary", style="muted", max_width=66, overflow="ellipsis")
         for p in rows:
             prod = "[ok]✓[/]" if p.produces_findings else "·"
             auth = "[err]auth[/]" if p.needs_auth else "·"
-            t.add_row(p.name, prod, auth, p.summary)
+            if with_tools:
+                n = tool_counts.get(p.name, 0)
+                tn = f"[accent]{n}[/]" if n else "[muted]·[/]"
+                t.add_row(p.name, prod, auth, tn, p.summary)
+            else:
+                t.add_row(p.name, prod, auth, p.summary)
         console.print(Padding(t, (0, 0, 0, 2)))
     if not only_category:
         console.print(f"  [muted]{len(phases_mod.PHASES)} phases across "
                        f"{len(phases_mod.CATEGORY_ORDER)} categories. "
-                       f"Deep view: [accent]/phases <name>[/][/]")
+                       f"Deep view: [accent]/phases <name>[/] · "
+                       f"Tool counts: [accent]/phases --with-tools[/][/]")
 
 
 def _handle_prompts(arg: str, agent: "Agent", console: Console) -> None:

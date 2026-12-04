@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
 from pathlib import Path
+
+import httpx
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.application import run_in_terminal
@@ -59,7 +62,7 @@ COMMANDS = {
     "chain": "chain candidates from a proven finding: /chain <handle> <finding>  (passthrough to bbcli)",
     "replay": "replay a captured request: /replay <request-id>  (passthrough to bbcli)",
     "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
-    "lab": "list or open local lab environments: /lab  ·  /lab <name>  (read-only, never starts services)",
+    "lab": "list, inspect, or launch local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  (safe-entry allowlist)",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -753,17 +756,22 @@ def _handle_evidence(agent: Agent, arg: str, console: Console) -> None:
 
 
 def _handle_lab(arg: str, console: Console) -> None:
-    """/lab              — list every lab directory under ~/
-       /lab <name>       — show entry points + README head for one lab
-                            (unique prefix match ok)
+    """/lab                     — list every lab directory under ~/
+       /lab <name>              — show entry points + README head
+       /lab run <name>          — launch via the first SAFE entry point
+                                   (docker-compose / Makefile / Taskfile)
+                                   subject to the lab.SAFE_ENTRY_POINTS
+                                   allowlist. Pass --dry-run to just
+                                   print the argv argus would spawn.
 
-    Read-only. Never starts services. Operator sees what's there and
-    picks the entry point themselves — safer than argus running a
-    docker-compose up on a lab that still has credentials in it.
+    Launch is deliberately narrow: argus will not run a raw start.sh.
+    A docker-compose or Makefile lab typically stands up an isolated
+    network; a bare script could be anything.
     """
+    import shlex, subprocess
     from argus import lab as lab_mod
-    arg = arg.strip()
-    if not arg:
+    tokens = shlex.split(arg) if arg else []
+    if not tokens:
         labs = lab_mod.discover()
         if not labs:
             console.print("  [muted]No labs found. Looking for dirs under ~/ matching "
@@ -778,9 +786,46 @@ def _handle_lab(arg: str, console: Console) -> None:
             t.add_row(l.name, entries, str(l.path))
         console.print(Padding(t, (0, 0, 0, 2)))
         return
-    l = lab_mod.find(arg)
+
+    if tokens[0] == "run":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /lab run <name> [--dry-run][/]")
+            return
+        name = tokens[1]
+        dry = "--dry-run" in tokens
+        l = lab_mod.find(name)
+        if l is None:
+            console.print(f"  [err]No lab matches {name!r}[/]")
+            return
+        picked = lab_mod.pick_launch(l)
+        if picked is None:
+            console.print(f"  [err]No safe launcher in {l.name} — found entry points: "
+                          f"{', '.join(l.entry_points) or 'none'}[/]")
+            console.print(f"  [muted]Safe entry points today: "
+                          f"{', '.join(lab_mod.SAFE_ENTRY_POINTS)}[/]")
+            return
+        entry, cmd = picked
+        argv_s = " ".join(cmd)
+        console.print(f"  [muted]Lab:[/] [accent]{l.name}[/]  "
+                      f"[muted]({l.path})[/]")
+        console.print(f"  [muted]Entry:[/] [accent]{entry}[/]  "
+                      f"[muted]→[/] [accent]{argv_s}[/]")
+        if dry:
+            console.print("  [muted]--dry-run: not spawning.[/]")
+            return
+        try:
+            p = subprocess.run(cmd, cwd=str(l.path), check=False)
+        except FileNotFoundError:
+            console.print(f"  [err]{cmd[0]} not on PATH — install it first[/]")
+            return
+        marker = "ok" if p.returncode == 0 else "err"
+        console.print(f"  [{marker}]{entry} exit={p.returncode}[/]")
+        return
+
+    name = tokens[0]
+    l = lab_mod.find(name)
     if l is None:
-        console.print(f"  [err]No lab matches {arg!r} (exact or unique prefix).[/]")
+        console.print(f"  [err]No lab matches {name!r} (exact or unique prefix).[/]")
         console.print("  [muted]Run /lab to see every discovered lab.[/]")
         return
     console.print(f"  [accent]{l.name}[/] [muted]— {l.path}[/]")
@@ -788,6 +833,11 @@ def _handle_lab(arg: str, console: Console) -> None:
         console.print(f"  [muted]Entry points:[/] {', '.join(l.entry_points)}")
     else:
         console.print("  [muted]No obvious entry points (docker-compose, Makefile, start.sh, …).[/]")
+    picked = lab_mod.pick_launch(l)
+    if picked is not None:
+        entry, cmd = picked
+        console.print(f"  [muted]Launchable with:[/] [accent]/lab run {l.name}[/] "
+                      f"[muted]→ {' '.join(cmd)} in {l.path}[/]")
     if l.readme_head:
         console.print(Padding("[muted]── README head ──[/]", (1, 0, 0, 2)))
         console.print(Padding(l.readme_head, (0, 0, 0, 2)))
@@ -906,19 +956,81 @@ def _handle_intel(arg: str, console: Console) -> None:
 
 
 def _handle_bbcli_passthrough(name: str, arg: str, console: Console) -> None:
-    """One handler for /dedup, /chain, /replay, /retest — all map to a
-    bbcli subcommand with the same name. Keeps argus's slash surface
-    aligned with the workspace CLI without re-implementing the logic.
+    """Dispatchers for /dedup, /chain, /replay, /retest.
 
-    Commands not present in bbcli emit a clear error with the bbcli
-    command line the operator can wire up.
+    /retest  — if arg is `<handle> <finding-id>` AND that evidence bucket
+                has a request.har, run the local HAR replay (httpx) and
+                print the diff summary. Otherwise bbcli passthrough.
+    /chain   — if arg is `<handle> <finding-id>` and the evidence bucket
+                exists, feed the finding's meta + notes into bbcli chain
+                via stdin so the engine starts from real context instead
+                of asking for it.
+    /dedup, /replay — pure bbcli passthrough.
     """
-    # Known-safe passthrough map (bbcli already exposes these).
+    import shlex, subprocess
+    from argus import evidence
+    tokens = shlex.split(arg) if arg else []
+
+    if name == "retest" and len(tokens) == 2:
+        handle, finding_id = tokens
+        bucket = evidence.EVIDENCE_ROOT / evidence._slugify(handle) / finding_id
+        har = bucket / "request.har"
+        if har.exists():
+            from argus.har_replay import replay as _har_replay
+            console.print(f"  [muted]Replaying {har}[/]")
+            report = _har_replay(handle, finding_id)
+            if not report.entries:
+                console.print("  [err]HAR has no entries or could not be parsed[/]")
+                return
+            console.print(f"  [ok]{report.summary()}[/]")
+            t = Table(box=None, padding=(0, 2))
+            t.add_column("verdict", style="muted")
+            t.add_column("status", style="muted")
+            t.add_column("body sim", style="muted")
+            t.add_column("url", style="muted")
+            for r in report.entries[:20]:
+                color = {"fixed": "ok", "still-live": "err",
+                         "changed": "accent", "error": "muted"}.get(r.verdict, "muted")
+                status = (f"{r.status_before}→{r.status_after}"
+                          if r.status_before != r.status_after
+                          else f"{r.status_after}")
+                sim = f"{r.body_similarity*100:.0f}%"
+                t.add_row(f"[{color}]{r.verdict}[/]", status, sim,
+                          f"{r.method} {r.url[:60]}")
+            console.print(Padding(t, (0, 0, 0, 2)))
+            return
+        # Falls through to bbcli passthrough if no HAR.
+
+    if name == "chain" and len(tokens) == 2:
+        handle, finding_id = tokens
+        bucket = evidence.EVIDENCE_ROOT / evidence._slugify(handle) / finding_id
+        meta_path = bucket / "meta.json"
+        notes_path = bucket / "notes.md"
+        if meta_path.exists():
+            try:
+                meta = json.loads(meta_path.read_text())
+            except (OSError, ValueError):
+                meta = {}
+            notes = notes_path.read_text() if notes_path.exists() else ""
+            stdin_payload = json.dumps({"finding": meta, "notes": notes})
+            argv = bbcli_argv()
+            if argv is None:
+                console.print("  [err]bbcli not found[/]")
+                return
+            console.print(f"  [muted]Auto-feeding bucket {bucket} → bbcli chain {handle}[/]")
+            p = subprocess.run(argv + ["chain", handle],
+                                input=stdin_payload, text=True,
+                                capture_output=True, timeout=1800)
+            out = (p.stdout or "") + (("\n" + p.stderr) if p.stderr else "")
+            console.print(Padding(out[-4000:], (0, 0, 0, 2)))
+            return
+
+    # Default passthrough.
     passthrough = {
         "dedup": "dedup",
-        "chain": "chain",       # bbcli chain <handle> <finding>
-        "replay": "replay",     # bbcli replay <request-id>
-        "retest": "retest",     # bbcli retest <finding>
+        "chain": "chain",
+        "replay": "replay",
+        "retest": "retest",
     }
     sub = passthrough.get(name)
     if not sub:
@@ -1869,11 +1981,28 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
         f"{agent.cfg.backend} · {agent.cfg.server_url}"
         + (f" · {err_detail}" if err_detail else ""))
 
-    # LM Studio model pick (lmstudio backend only)
-    if agent.cfg.backend == "lmstudio":
+    # LM Studio / exo model pick (both use OpenAI-compat client)
+    if agent.cfg.backend in ("lmstudio", "exo"):
         model = getattr(agent.client, "model", None)
         row(OK if model else WARN, "model",
             model or "(backend-pinned, no explicit model set)")
+
+    # Also probe the backends we are not currently using — useful for
+    # "which backend should I switch to" at a glance.
+    for other_backend, default_url in [("llama", "http://localhost:8010"),
+                                        ("lmstudio", "http://localhost:1234"),
+                                        ("exo", "http://localhost:52415")]:
+        if other_backend == agent.cfg.backend:
+            continue
+        try:
+            with httpx.Client(timeout=1.5) as c:
+                probe_url = default_url if other_backend == "llama" else f"{default_url}/v1/models"
+                r = c.get(probe_url)
+                up = r.status_code < 500
+        except Exception:
+            up = False
+        row(OK if up else WARN, f"other backend", f"{other_backend} at {default_url} "
+            + ("(reachable)" if up else "(not running)"))
 
     # --- Workspace ---
     bb = bbcli_argv()

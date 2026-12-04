@@ -26,6 +26,23 @@ ENTRY_POINTS = (
     "pyproject.toml", "package.json", "Taskfile.yml",
     "README.md", "SETUP.md", "LAB.md",
 )
+# /lab run <name> will launch THESE entry points without a confirmation
+# prompt; anything else needs --force. docker-compose/make are safe
+# because they typically stand up an isolated container network. A raw
+# start.sh is NOT in the allowlist — it could be anything.
+SAFE_ENTRY_POINTS = (
+    "docker-compose.yml", "docker-compose.yaml", "compose.yaml",
+    "Makefile", "Taskfile.yml",
+)
+# Mapping from entry-point file → the argv to spawn. Keys match
+# SAFE_ENTRY_POINTS exactly.
+LAUNCH_COMMANDS = {
+    "docker-compose.yml": ["docker", "compose", "up", "-d"],
+    "docker-compose.yaml": ["docker", "compose", "up", "-d"],
+    "compose.yaml": ["docker", "compose", "up", "-d"],
+    "Makefile": ["make"],
+    "Taskfile.yml": ["task"],
+}
 
 
 @dataclass
@@ -90,6 +107,16 @@ def discover() -> list[Lab]:
             readme_head=_readme_head(path),
         ))
     return out
+
+
+def pick_launch(lab: Lab) -> tuple[str, list[str]] | None:
+    """Return (entry_point_name, argv) for the first safe entry point
+    present in the lab, or None if no safe launcher is available.
+    Order matches SAFE_ENTRY_POINTS — docker-compose wins over Makefile."""
+    for name in SAFE_ENTRY_POINTS:
+        if name in lab.entry_points:
+            return name, LAUNCH_COMMANDS[name]
+    return None
 
 
 def find(name_or_prefix: str) -> Lab | None:

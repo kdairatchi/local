@@ -873,6 +873,131 @@ def test_lab_find_ambiguous_returns_none(tmp_path, monkeypatch):
     assert lab.find("lab") is None  # both match the prefix
 
 
+def test_lab_pick_launch_prefers_docker_compose(tmp_path, monkeypatch):
+    from argus import lab
+    d = tmp_path / "x-lab"
+    d.mkdir()
+    (d / "docker-compose.yml").write_text("")
+    (d / "Makefile").write_text("")
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    l = lab.discover()[0]
+    picked = lab.pick_launch(l)
+    assert picked is not None
+    entry, cmd = picked
+    assert entry == "docker-compose.yml"
+    assert cmd[:2] == ["docker", "compose"]
+
+
+def test_lab_pick_launch_falls_back_to_makefile(tmp_path, monkeypatch):
+    from argus import lab
+    d = tmp_path / "x-lab"
+    d.mkdir()
+    (d / "Makefile").write_text("")
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    l = lab.discover()[0]
+    entry, cmd = lab.pick_launch(l)
+    assert entry == "Makefile"
+    assert cmd == ["make"]
+
+
+def test_lab_pick_launch_returns_none_for_bare_shell(tmp_path, monkeypatch):
+    """start.sh is NOT in the safe-entry allowlist on purpose."""
+    from argus import lab
+    d = tmp_path / "x-lab"
+    d.mkdir()
+    (d / "start.sh").write_text("#!/bin/sh\necho hi")
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    l = lab.discover()[0]
+    assert lab.pick_launch(l) is None
+
+
+# ---------------------------------------------------------------------------
+# HAR replay
+# ---------------------------------------------------------------------------
+
+def _har_fixture(bucket: Path, url: str, method: str = "GET",
+                  prev_status: int = 200, prev_body: str = "ok",
+                  headers: list | None = None) -> None:
+    har = bucket / "request.har"
+    bucket.mkdir(parents=True, exist_ok=True)
+    har.write_text(json.dumps({"log": {"entries": [{
+        "request": {"url": url, "method": method,
+                     "headers": headers or []},
+        "response": {"status": prev_status,
+                      "content": {"size": len(prev_body), "text": prev_body}},
+    }]}}))
+
+
+def test_har_replay_empty_on_missing_har(tmp_path, monkeypatch):
+    from argus import har_replay, evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path)
+    report = har_replay.replay("missing", "none")
+    assert report.entries == []
+
+
+def test_har_replay_classify_still_live(tmp_path, monkeypatch):
+    """Monkeypatch _replay_one so we don't actually open a network socket."""
+    from argus import har_replay, evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path)
+    bucket = tmp_path / evidence._slugify("x") / "abc"
+    _har_fixture(bucket, "https://example.com/vuln", prev_status=200,
+                  prev_body="exploited")
+
+    def fake_replay(entry, timeout_s=10.0):
+        return har_replay.ReplayResult(
+            url="https://example.com/vuln", method="GET",
+            status_before=200, status_after=200,
+            length_before=9, length_after=9,
+            body_similarity=0.99, verdict="still-live",
+        )
+    monkeypatch.setattr(har_replay, "_replay_one", fake_replay)
+    report = har_replay.replay("x", "abc")
+    assert len(report.entries) == 1
+    assert report.entries[0].verdict == "still-live"
+
+
+def test_har_replay_classify_fixed_on_status_flip(tmp_path, monkeypatch):
+    from argus import har_replay
+    r = har_replay.ReplayResult(
+        url="u", method="GET",
+        status_before=200, status_after=403,
+        length_before=10, length_after=0,
+        body_similarity=0.0,
+    )
+    assert har_replay._classify(r) == "fixed"
+
+
+def test_har_replay_classify_changed_on_body_shift(tmp_path, monkeypatch):
+    from argus import har_replay
+    r = har_replay.ReplayResult(
+        url="u", method="GET",
+        status_before=200, status_after=200,
+        length_before=1000, length_after=50,
+        body_similarity=0.2,
+    )
+    assert har_replay._classify(r) == "changed"
+
+
+def test_har_replay_summary_groups_verdicts(tmp_path, monkeypatch):
+    from argus import har_replay
+    rep = har_replay.ReplayReport(handle="x", finding_id="a",
+                                    har_path=tmp_path / "x.har")
+    rep.entries = [
+        har_replay.ReplayResult(url="u", method="GET",
+                                 status_before=200, status_after=200,
+                                 length_before=1, length_after=1,
+                                 body_similarity=1.0, verdict="still-live"),
+        har_replay.ReplayResult(url="u", method="GET",
+                                 status_before=200, status_after=404,
+                                 length_before=1, length_after=1,
+                                 body_similarity=0.0, verdict="fixed"),
+    ]
+    s = rep.summary()
+    assert "entries=2" in s
+    assert "fixed=1" in s
+    assert "still-live=1" in s
+
+
 # ---------------------------------------------------------------------------
 # user commands (.md slash commands)
 # ---------------------------------------------------------------------------

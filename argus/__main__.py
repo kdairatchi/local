@@ -53,6 +53,7 @@ COMMANDS = {
     "fzf": "interactive picker (requires fzf): /fzf target | prompt | phase  — pipes the matching list through fzf and runs the deep view on the selection",
     "rce": "classify gf-rce URLs by sub-class: /rce classify <handle> [--probes]  ·  /rce probe <url>  — cgi-cmd-inj / server-eval / command-injection / deserialization / template-inject / ssrf-adjacent, probes substitute a live /oob payload",
     "tools": "two inventories: /tools  (~/tools grouped by phase)  ·  /tools --phase <name>  ·  /tools --unmapped  ·  /tools --bbcli  (~/claude-bug-bounty/tools grouped by function tag — platform-h1, programs-db, scope-mgmt, reports, intel, …)  ·  /tools --bbcli --tag <name>  ·  /tools --bbcli --grep <substring>",
+    "arsenal": "launch arsenal-ng (Orange-Cyberdefense 200+ pentest cheat-sheets, Go TUI): /arsenal  ·  /arsenal --search <query>  ·  /arsenal --category <cat>  ·  /arsenal --where  — TTY passthrough; TUI injects selected cheat into parent terminal",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -122,7 +123,8 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
-      "capture", "import", "search", "smart", "phases", "oob", "rce", "tools"],
+      "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
+      "arsenal"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -1668,6 +1670,78 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_arsenal(arg: str, console: Console) -> None:
+    """/arsenal                       — launch arsenal-ng (200+ pentest
+                                        cheat-sheets, TUI)
+    /arsenal --search <query>        — pre-seed the search box
+    /arsenal --category <cat>        — open to a category
+    /arsenal --where                 — print install path + exit
+
+    arsenal-ng is a Go TUI. This handler hands the terminal over to
+    it as a child process; on exit, the operator is back in sift.
+    The TUI injects the selected command into the parent terminal
+    using /dev/tty, so a copy-paste happens automatically.
+
+    Install: `go install github.com/Orange-Cyberdefense/arsenal-ng@latest`
+    or grab the Kali package `arsenal-ng`.
+    """
+    import os
+    import shlex
+    import shutil
+    import subprocess
+
+    bin_path = os.environ.get("ARSENAL_NG_BIN", "").strip() or \
+                shutil.which("arsenal-ng")
+    if not bin_path:
+        # Common Go install location, in case $PATH doesn't include ~/go/bin.
+        candidate = Path.home() / "go" / "bin" / "arsenal-ng"
+        if candidate.exists():
+            bin_path = str(candidate)
+
+    if not bin_path:
+        console.print("  [err]arsenal-ng not installed[/] "
+                       "[muted](set ARSENAL_NG_BIN or `go install "
+                       "github.com/Orange-Cyberdefense/arsenal-ng@latest`)[/]")
+        return
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+
+    if "--where" in tokens:
+        console.print(f"  [accent]{bin_path}[/]")
+        return
+
+    argv = [bin_path]
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t in ("--search", "-s") and i + 1 < len(tokens):
+            argv.extend(["--search", tokens[i + 1]]); i += 2; continue
+        if t in ("--category", "-c") and i + 1 < len(tokens):
+            argv.extend(["--category", tokens[i + 1]]); i += 2; continue
+        # pass-through any other flag — arsenal-ng's own flag parser
+        # decides if it's valid.
+        argv.append(t); i += 1
+
+    console.print(f"  [muted]Launching arsenal-ng …[/] "
+                   f"[muted](Ctrl-C to cancel, enter to run a cheat)[/]")
+    try:
+        # TTY passthrough: no capture_output, no redirect, child owns
+        # the terminal. Returns whatever exit code the TUI produces.
+        rc = subprocess.run(argv, check=False).returncode
+    except KeyboardInterrupt:
+        console.print("  [muted]arsenal-ng cancelled.[/]")
+        return
+    except FileNotFoundError:
+        console.print(f"  [err]Vanished mid-launch: {bin_path}[/]")
+        return
+    if rc not in (0, 1, 130):   # 130 = Ctrl-C in most TUIs
+        console.print(f"  [muted]arsenal-ng exited with code {rc}[/]")
 
 
 def _handle_tools(arg: str, console: Console) -> None:
@@ -3969,6 +4043,17 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
         "not found — the ego_browser AI-tool will error. "
         "Install ego-lite from github.com/citrolabs/ego-lite")
 
+    # arsenal-ng (used by the /arsenal command).
+    _arsenal_env = os.environ.get("ARSENAL_NG_BIN", "").strip()
+    _arsenal_go = Path.home() / "go" / "bin" / "arsenal-ng"
+    arsenal_path = (_arsenal_env or shutil.which("arsenal-ng")
+                     or (str(_arsenal_go) if _arsenal_go.exists() else ""))
+    row(OK if arsenal_path else WARN, "arsenal-ng",
+        arsenal_path or
+        "not found — /arsenal is unavailable. "
+        "Install: `go install github.com/Orange-Cyberdefense/arsenal-ng@latest` "
+        "or apt install arsenal-ng (Kali)")
+
     # --- Shared journal ---
     if SHARED_JOURNAL.exists():
         from argus.journal_gc import check as _j_check
@@ -4318,6 +4403,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_rce(arg, console)
     elif cmd == "tools":
         _handle_tools(arg, console)
+    elif cmd == "arsenal":
+        _handle_arsenal(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

@@ -318,6 +318,7 @@ Grouped under `/help`. One line per command.
 | Command | What it does |
 |---|---|
 | `/fzf target\|prompt\|phase` | Pipe matching list through fzf; runs deep view on selection |
+| `/arsenal [--search q] [--category c]` | Launch arsenal-ng (Orange-Cyberdefense, 200+ pentest cheat-sheets, Go TUI); TTY passthrough — selected cheat is injected into parent terminal |
 | `/prompts` | List saved prompts at `~/.argus/prompts/<name>.md` |
 | `/prompts save <name> --last` | Save last user message |
 | `/prompts use <name> --var key=value` | Inject as next turn with `{{var}}` substitution |

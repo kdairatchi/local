@@ -199,12 +199,13 @@ PHASES: tuple[Phase, ...] = (
     Phase(
         name="mobile-app",
         category="exploit",
-        summary="Mobile client audit — apk2url for Android extraction, "
-                "jadx-headless for decompile, Frida/objection for "
-                "runtime. Target hardcoded secrets, insecure WebView, "
-                "SSL pinning bypass, deep-link handlers, exported "
-                "activities. Pairs with /js-attack when the app "
-                "embeds a webview.",
+        summary="Mobile client audit — `jsattack mobile -f apks.txt` "
+                "pulls + scans Android APKs (extracts JS, endpoints, "
+                "secrets, manifest issues). jadx-headless for deeper "
+                "decompile, Frida/objection for runtime. Target "
+                "hardcoded secrets, insecure WebView, SSL pinning "
+                "bypass, deep-link handlers, exported activities. "
+                "Pairs with /js-attack when the app embeds a webview.",
         produces_findings=True,
         vuln_classes=("mobile-webview", "mobile-ipc",
                        "insecure-storage", "ssl-pinning"),
@@ -212,10 +213,16 @@ PHASES: tuple[Phase, ...] = (
     Phase(
         name="js-attack",
         category="exploit",
-        summary="JS bundle SOURCE→SINK tracing — /js-attack skill + "
-                "JSFinder/LinkFinder/JSNinja/Lazyxss. Hunts "
-                "prototype pollution, postMessage abuse, DOM XSS, "
-                "hidden routes, hardcoded tokens in bundles.",
+        summary="JS bundle SOURCE→SINK tracing. Primary tool: "
+                "`jsattack` (kdairatchi, Go) — single pipeline for "
+                "recon → analyze → sourcemaps → libs (retire.js CVE) "
+                "→ wayback → chain. Sub-commands used in order: "
+                "`jsattack recon`, `jsattack secrets`, `jsattack sinks`, "
+                "`jsattack postmsg`, `jsattack probe` (active CORS/"
+                "JSONP/postMessage/prototype-pollution), "
+                "`jsattack chain report.json`, `jsattack validate`. "
+                "Hunts prototype pollution, postMessage abuse, DOM XSS, "
+                "hidden routes, hardcoded tokens.",
         produces_findings=True,
         vuln_classes=("dom-xss", "prototype-pollution",
                        "postmessage-abuse", "client-side-logic"),

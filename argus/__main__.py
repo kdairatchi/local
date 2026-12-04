@@ -54,6 +54,7 @@ COMMANDS = {
     "rce": "classify gf-rce URLs by sub-class: /rce classify <handle> [--probes]  ·  /rce probe <url>  — cgi-cmd-inj / server-eval / command-injection / deserialization / template-inject / ssrf-adjacent, probes substitute a live /oob payload",
     "tools": "two inventories: /tools  (~/tools grouped by phase)  ·  /tools --phase <name>  ·  /tools --unmapped  ·  /tools --bbcli  (~/claude-bug-bounty/tools grouped by function tag — platform-h1, programs-db, scope-mgmt, reports, intel, …)  ·  /tools --bbcli --tag <name>  ·  /tools --bbcli --grep <substring>",
     "arsenal": "launch arsenal-ng (Orange-Cyberdefense 200+ pentest cheat-sheets, Go TUI): /arsenal  ·  /arsenal --search <query>  ·  /arsenal --category <cat>  ·  /arsenal --where  — TTY passthrough; TUI injects selected cheat into parent terminal",
+    "jsattack": "kdairatchi's jsattack 2.1+ CLI — JS hunting pipeline: /jsattack all -u <target> · recon · analyze · libs · sourcemaps · secrets · sinks · postmsg · probe · mobile · chain <report.json> · validate · triage · diff · gori",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -124,7 +125,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
-      "arsenal"],
+      "arsenal", "jsattack"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -1927,6 +1928,75 @@ def _handle_arsenal(arg: str, console: Console) -> None:
         return
     if rc not in (0, 1, 130):   # 130 = Ctrl-C in most TUIs
         console.print(f"  [muted]arsenal-ng exited with code {rc}[/]")
+
+
+def _handle_jsattack(arg: str, console: Console) -> None:
+    """/jsattack <subcommand> [flags]  — kdairatchi's jsattack 2.1+ CLI.
+
+    Direct passthrough — the CLI is a Go binary with its own flag
+    parser, and sift stays out of its way. The handler's job is to
+    (a) find the binary, (b) print the exact command it's about to
+    run (so the operator sees it in the transcript), (c) exec it with
+    TTY/stdout/stderr passthrough so output streams normally.
+
+    Common recipes (from `jsattack --help`):
+
+      /jsattack all -u https://target.com       # recon→analyze→sourcemaps→
+                                                  # wayback→CVE→chain
+      /jsattack recon -f live-hosts.txt         # batch
+      /jsattack mobile -f apks.txt              # pull + scan Android APKs
+      /jsattack libs -u https://target.com      # retire.js CVE match
+      /jsattack secrets -u https://target.com
+      /jsattack sinks -u https://target.com     # DOM XSS tainted vs clean
+      /jsattack postmsg -u https://target.com
+      /jsattack probe -u https://target.com     # active CORS/JSONP/postMsg
+      /jsattack chain report.json               # A→B exploit chain
+                                                  # suggestions from report
+      /jsattack validate report.json            # bounded browser validation
+      /jsattack triage report.json              # filter by status + confidence
+      /jsattack diff old.json new.json          # added/removed findings
+
+    Install: binary expected at ~/.local/bin/jsattack or on PATH.
+    Override with JSATTACK_BIN env var.
+    """
+    import os
+    import shlex
+    import shutil
+    import subprocess
+
+    bin_path = os.environ.get("JSATTACK_BIN", "").strip() \
+                or shutil.which("jsattack")
+    if not bin_path:
+        candidate = Path.home() / ".local" / "bin" / "jsattack"
+        if candidate.exists():
+            bin_path = str(candidate)
+    if not bin_path:
+        console.print("  [err]jsattack not installed[/] "
+                       "[muted](set JSATTACK_BIN, or install from "
+                       "kdairatchi/jsattack)[/]")
+        return
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+
+    # No sub-command = print the CLI's own help, which teaches the
+    # operator the surface without claiming knowledge sift doesn't have.
+    argv = [bin_path] + (tokens if tokens else ["--help"])
+    cmd_shown = " ".join(shlex.quote(a) for a in argv)
+    console.print(f"  [muted]$[/] [accent]{cmd_shown}[/]")
+    try:
+        rc = subprocess.run(argv, check=False).returncode
+    except KeyboardInterrupt:
+        console.print("  [muted]jsattack cancelled.[/]")
+        return
+    except FileNotFoundError:
+        console.print(f"  [err]Vanished mid-launch: {bin_path}[/]")
+        return
+    if rc not in (0, 1, 2, 130):
+        console.print(f"  [muted]jsattack exited with code {rc}[/]")
 
 
 def _handle_tools(arg: str, console: Console) -> None:
@@ -4291,6 +4361,26 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
         "Install: `go install github.com/Orange-Cyberdefense/arsenal-ng@latest` "
         "or apt install arsenal-ng (Kali)")
 
+    # jsattack — kdairatchi's JS hunting CLI (/jsattack command).
+    _jsa_env = os.environ.get("JSATTACK_BIN", "").strip()
+    _jsa_local = Path.home() / ".local" / "bin" / "jsattack"
+    jsa_path = (_jsa_env or shutil.which("jsattack")
+                 or (str(_jsa_local) if _jsa_local.exists() else ""))
+    jsa_detail = jsa_path
+    if jsa_path:
+        try:
+            v = subprocess.run([jsa_path, "--version"],
+                                capture_output=True, text=True,
+                                timeout=2).stdout.strip()
+            if v:
+                jsa_detail = f"{jsa_path} · {v}"
+        except Exception:
+            pass
+    row(OK if jsa_path else WARN, "jsattack",
+        jsa_detail or
+        "not found — /jsattack is unavailable. "
+        "Install: binary at ~/.local/bin/jsattack or on PATH")
+
     # --- Shared journal ---
     if SHARED_JOURNAL.exists():
         from argus.journal_gc import check as _j_check
@@ -4643,6 +4733,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_tools(arg, console)
     elif cmd == "arsenal":
         _handle_arsenal(arg, console)
+    elif cmd == "jsattack":
+        _handle_jsattack(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

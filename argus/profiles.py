@@ -117,7 +117,9 @@ RECON = Profile(
           "fingerprints, cloud assets, and privilege boundaries."),
     focus=("- Use passive and semi-active recon only — subdomain enum "
            "(subfinder, Sublist3r, massdns, Chaos API), wayback/crtsh, "
-           "JS harvesting (/js-attack skill, JSFinder, LinkFinder), "
+           "JS harvesting via `jsattack recon` + `jsattack secrets` "
+           "+ `jsattack libs` (retire.js CVE match), fallback: "
+           "JSFinder/LinkFinder. "
            "httpx, katana, nuclei informational templates. No payload "
            "fuzzing.\n"
            "- When the target exposes an API, run /doc-attack to map "
@@ -160,7 +162,10 @@ RECON = Profile(
 #     local research agent (Ollama/LM Studio + SearXNG stack); use for
 #     multi-step iterative research questions.
 #   - /doc-attack — API/Swagger/GraphQL discovery pipeline.
-#   - /js-attack — JS bundle mining + SOURCE→SINK tracing.
+#   - /js-attack skill + `jsattack` CLI (kdairatchi/jsattack 2.1+):
+#       `jsattack all -u <target>` for the full pipeline,
+#       `jsattack mobile -f apks.txt` for APK triage,
+#       `jsattack validate report.json` for bounded browser confirms.
 RESEARCH = Profile(
     name="research",
     role=("You are Argus running in RESEARCH profile — security research "
@@ -183,9 +188,11 @@ RESEARCH = Profile(
            "novel; a 'new bug' is only new after this check. Use "
            "tools/cve_deep_explain.py for a structured per-CVE view.\n"
            "- Reach for /doc-attack when the research subject exposes an "
-           "API (Swagger/OpenAPI/GraphQL/Postman); /js-attack when it "
-           "ships a JS bundle. These skills give you the concrete "
-           "endpoint/sink surface to anchor the research against.\n"
+           "API (Swagger/OpenAPI/GraphQL/Postman); `jsattack all -u "
+           "<target>` (kdairatchi/jsattack 2.1+) when it ships a JS "
+           "bundle. For mobile targets, `jsattack mobile -f apks.txt` "
+           "pulls + scans Android APKs in one pass. These give you the "
+           "concrete endpoint/sink surface to anchor research against.\n"
            "- Build minimal reproducible test cases and keep lab targets "
            "controllable (docker, local fork) so a reader can re-run.\n"
            "- Variant hunting: enumerate how an audited primitive could "

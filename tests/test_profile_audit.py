@@ -35,7 +35,9 @@ def test_research_profile_covers_searxng_and_github_ref() -> None:
     assert "SearXNG local" in present_names
     assert "local-deep-research" in present_names
     assert "/doc-attack" in present_names
-    assert "/js-attack" in present_names
+    # kdairatchi's jsattack CLI replaced the generic /js-attack skill
+    # reference in both recon + research profiles.
+    assert "jsattack CLI" in present_names
     assert "gap_researcher.py" in present_names
 
 
@@ -43,7 +45,7 @@ def test_recon_references_js_and_doc_attack() -> None:
     a = profile_audit.audit_one("recon")
     present_names = {r.name for r in a.present}
     assert "/doc-attack" in present_names
-    assert "/js-attack" in present_names
+    assert "jsattack CLI" in present_names
 
 
 def test_pentest_references_sift_primitives() -> None:

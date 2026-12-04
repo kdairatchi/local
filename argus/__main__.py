@@ -55,7 +55,7 @@ COMMANDS = {
     "tools": "two inventories: /tools  (~/tools grouped by phase)  ·  /tools --phase <name>  ·  /tools --unmapped  ·  /tools --bbcli  (~/claude-bug-bounty/tools grouped by function tag — platform-h1, programs-db, scope-mgmt, reports, intel, …)  ·  /tools --bbcli --tag <name>  ·  /tools --bbcli --grep <substring>",
     "arsenal": "launch arsenal-ng (Orange-Cyberdefense 200+ pentest cheat-sheets, Go TUI): /arsenal  ·  /arsenal --search <query>  ·  /arsenal --category <cat>  ·  /arsenal --where  — TTY passthrough; TUI injects selected cheat into parent terminal",
     "jsattack": "kdairatchi's jsattack 2.1+ CLI — JS hunting pipeline: /jsattack all -u <target> · recon · analyze · libs · sourcemaps · secrets · sinks · postmsg · probe · mobile · chain <report.json> · validate · triage · diff · gori",
-    "run": "full-workflow ONE-LINER: /run <handle> [--phases a,b,c] [--dry-run] — chains lock → recon run (bbcli brain hunt --phase recon) → recon triage → rce classify → each --phases step → dashboard. Scope-gated at step 1.",
+    "run": "full-workflow ONE-LINER: /run <handle> [--phases a,b,c] [--mode cli|ai] [--dry-run] — chains lock → recon → triage → classify → <phases> → dashboard. DEFAULT --mode cli: pure tooling, no LLM (runs ~/claude-bug-bounty/tools/recon_chain.sh et al). --mode ai routes through bbcli brain hunt (LLM). Scope-gated at step 1.",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -76,7 +76,7 @@ COMMANDS = {
     "lab": "list, inspect, launch, or stop local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  ·  /lab stop <name>  (safe-entry allowlist)",
     "import": "drop a HAR from Caido/Burp/DevTools into an evidence bucket: /import <har-path> [--handle H] [--title \"…\"] [--sev H|M|L] [--vc <class>]",
     "target": "scaffold / list / show / lock / dashboard bbcli targets: /target add <handle> [--program <name>] [--platform <plat>]  ·  /target list  ·  /target show <handle>  ·  /target lock <handle>  (freeze SCOPE.md into scope.json so /scope check works)  ·  /target dashboard <handle>  (side-view: scope, recon, evidence, snapshots, journal, jump-points)",
-    "recon-run": "TRIGGER recon (not just read it): /recon run <handle>  — dispatches `bbcli brain hunt --phase recon <handle>`, scope-gated first. Also /recon start | /recon begin.",
+    "recon-run": "TRIGGER recon (not just read it): /recon run <handle> [--mode cli|ai]. DEFAULT --mode cli: runs recon_chain.sh directly, NO LLM. --mode ai: dispatches bbcli brain hunt (LLM). Scope-gated first. Also /recon start | /recon begin.",
     "plan": "plan mode — tool calls return stub results so the model drafts without executing: /plan [on|off]",
     "cost": "transparency meter: tokens, turns, tool calls, elapsed for this session",
     "review": "adversarial self-review of the last assistant turn: /review [additional-focus]",
@@ -2806,13 +2806,23 @@ def _handle_prompts(arg: str, agent: "Agent", console: Console) -> None:
 
 
 def _recon_run(handle: str, extra: list[str], console: Console) -> None:
-    """Dispatch `bbcli brain hunt --phase recon <handle>`.
+    """Dispatch recon in one of two modes:
 
-    /recon <h> READS what's on disk. /recon run <h> CREATES what's on
-    disk. Previously, hitting "recon folder is empty" was a dead-end
-    because sift had no verb for "actually go generate it". Now it
-    does — and the entry point is bbcli's own brain hunt runner so we
-    stay on one engine instead of forking the surface mapper.
+      cli mode (default): pure tooling, NO LLM.
+          Runs ~/claude-bug-bounty/tools/recon_chain.sh <handle>.
+          subfinder/assetfinder/httpx/gau/katana + classifiers.
+          Fastest path, deterministic, no model tokens burned.
+
+      ai mode:           bbcli brain hunt --phase recon <handle>.
+          Routes through the configured LLM runtime for
+          context-aware recon planning. Slower, costs tokens,
+          useful for targets where the planner's judgment helps.
+
+    Mode is picked by `--mode cli|ai`; default cli, because the
+    user pointed out recon through tools doesn't need an LLM.
+    Extra args after --mode are passed through to the chosen
+    runner (bbcli in ai mode; nothing in cli mode since
+    recon_chain.sh takes only <handle> [domain]).
     """
     import shlex
     import shutil
@@ -2843,31 +2853,60 @@ def _recon_run(handle: str, extra: list[str], console: Console) -> None:
                        f"scope.json — locking first…[/]")
         _target_lock(handle, console)
 
-    # Resolve bbcli. If missing, fall back to printing the manual
-    # commands so the operator can run them in another pane.
-    bbcli_bin = shutil.which("bbcli")
-    if not bbcli_bin:
-        console.print(f"  [err]bbcli not on PATH.[/] "
-                       f"[muted]Manual: cd ~/claude-bug-bounty && "
-                       f"bbcli brain hunt --phase recon {handle}[/]")
-        return
+    # Parse --mode out of extra; default to cli so recon never
+    # fires an LLM round-trip unless the operator asked for it.
+    mode = "cli"
+    passthrough: list[str] = []
+    i = 0
+    while i < len(extra):
+        if extra[i] == "--mode" and i + 1 < len(extra):
+            m = extra[i + 1].lower()
+            if m not in ("cli", "ai"):
+                console.print(f"  [err]--mode must be cli or ai (got "
+                               f"{extra[i + 1]!r})[/]")
+                return
+            mode = m
+            i += 2
+        else:
+            passthrough.append(extra[i])
+            i += 1
 
-    argv = [bbcli_bin, "brain", "hunt", "--phase", "recon", handle]
-    if extra:
-        argv.extend(extra)
+    bb_root = Path.home() / "claude-bug-bounty"
+    if mode == "cli":
+        chain = bb_root / "tools" / "recon_chain.sh"
+        if not chain.is_file():
+            console.print(f"  [err]recon_chain.sh missing at {chain}[/]")
+            return
+        argv = [str(chain), handle]
+        if passthrough:
+            argv.extend(passthrough)
+        label = "cli · recon_chain.sh"
+    else:
+        bbcli_bin = shutil.which("bbcli")
+        if not bbcli_bin:
+            console.print(f"  [err]bbcli not on PATH for ai mode.[/] "
+                           f"[muted]Use [accent]/recon run {handle} "
+                           "--mode cli[/] [muted]or install bbcli.[/]")
+            return
+        argv = [bbcli_bin, "brain", "hunt", "--phase", "recon", handle]
+        if passthrough:
+            argv.extend(passthrough)
+        label = "ai · bbcli brain hunt"
+
     cmd_shown = " ".join(shlex.quote(a) for a in argv)
+    console.print(f"  [muted]mode:[/] [accent]{label}[/]")
     console.print(f"  [muted]$[/] [accent]{cmd_shown}[/]")
     try:
         rc = subprocess.run(
             argv,
-            cwd=str(Path.home() / "claude-bug-bounty"),
+            cwd=str(bb_root),
             check=False,
         ).returncode
     except KeyboardInterrupt:
         console.print("  [muted]recon cancelled.[/]")
         return
     except FileNotFoundError:
-        console.print(f"  [err]bbcli vanished: {bbcli_bin}[/]")
+        console.print(f"  [err]runner vanished: {argv[0]}[/]")
         return
     if rc == 0:
         console.print(f"  [ok]recon complete[/] "
@@ -2880,21 +2919,27 @@ def _recon_run(handle: str, extra: list[str], console: Console) -> None:
 
 
 def _handle_run(arg: str, console: Console) -> None:
-    """/run <handle> [--phases a,b,c] [--dry-run]
+    """/run <handle> [--phases a,b,c] [--mode cli|ai] [--dry-run]
 
-    The end-to-end one-liner the operator asked for. Chains the
-    minimum viable workflow:
+    The end-to-end one-liner. Chains the minimum viable workflow:
 
         /target lock <h>                 # freeze scope
-        /recon run <h>                   # bbcli brain hunt --phase recon
+        /recon run <h> --mode <mode>     # cli=recon_chain.sh, ai=bbcli brain
         /recon <h>                       # triage priority signals
         /rce classify <h>                # classify any gf-rce hits
-        (phases from --phases, one per step)
+        (phases from --phases, one per step — cli=per-phase shell runner
+         when available, ai=bbcli brain hunt --phase)
         /target dashboard <h>            # final overview
 
-    Use --dry-run to print the plan without executing. The step order
-    is fixed; --phases only picks WHICH exploit phases run between
-    classify and dashboard, from the catalog.
+    Modes:
+      cli (default): pure tooling, NO LLM. Dispatches shell scripts
+          under ~/claude-bug-bounty/tools/. Fastest, deterministic,
+          doesn't burn model tokens. The user's point: running recon
+          through all tools on scope doesn't need an LLM.
+      ai: routes bbcli brain hunt through the configured LLM runtime.
+          Slower, costs tokens; use when planner judgment helps.
+
+    --dry-run prints the plan without executing.
     """
     import shlex
     import shutil
@@ -2909,19 +2954,29 @@ def _handle_run(arg: str, console: Console) -> None:
         return
     if not tokens:
         console.print(
-            "  [err]Usage: /run <handle> [--phases a,b,c] [--dry-run][/]\n"
-            "  [muted]Chains: lock → recon run → recon triage → rce "
-            "classify → <phases> → dashboard.[/]"
+            "  [err]Usage: /run <handle> [--phases a,b,c] "
+            "[--mode cli|ai] [--dry-run][/]\n"
+            "  [muted]Default --mode cli: runs tooling scripts, "
+            "no LLM. Chains: lock → recon → triage → classify → "
+            "<phases> → dashboard.[/]"
         )
         return
 
     handle = tokens[0].strip().lower()
     phases_arg: list[str] = []
     dry = False
+    mode = "cli"
     i = 1
     while i < len(tokens):
         if tokens[i] == "--phases" and i + 1 < len(tokens):
             phases_arg = [p.strip() for p in tokens[i + 1].split(",") if p.strip()]
+            i += 2
+        elif tokens[i] == "--mode" and i + 1 < len(tokens):
+            m = tokens[i + 1].lower()
+            if m not in ("cli", "ai"):
+                console.print(f"  [err]--mode must be cli or ai[/]")
+                return
+            mode = m
             i += 2
         elif tokens[i] == "--dry-run":
             dry = True
@@ -2946,27 +3001,69 @@ def _handle_run(arg: str, console: Console) -> None:
         return
 
     bbcli_bin = shutil.which("bbcli")
+    bb_root = Path.home() / "claude-bug-bounty"
+
+    # Resolve per-phase CLI runners. Map a phase → shell runner under
+    # ~/claude-bug-bounty/tools/. When no runner exists for a phase,
+    # cli mode falls back to bbcli brain hunt with a warning in the
+    # plan so the operator sees what's happening.
+    cli_phase_runners: dict[str, Path] = {
+        "recon":          bb_root / "tools" / "recon_chain.sh",
+        "subdomain-enum": bb_root / "tools" / "recon_chain.sh",
+        "js-mining":      bb_root / "tools" / "recon_chain.sh",
+    }
+
+    def _recon_argv() -> list[str]:
+        if mode == "cli":
+            chain = bb_root / "tools" / "recon_chain.sh"
+            return ["recon_chain.sh", str(chain), handle] if chain.is_file() \
+                    else ["bbcli", "brain", "hunt", "--phase", "recon", handle]
+        return ["bbcli", "brain", "hunt", "--phase", "recon", handle]
+
+    def _phase_argv(ph: str) -> list[str]:
+        if mode == "cli":
+            runner = cli_phase_runners.get(ph)
+            if runner and runner.is_file():
+                return [runner.name, str(runner), handle]
+            # No dedicated CLI runner — fallback annotation shows
+            # this in the dry-run output.
+            return ["bbcli", "brain", "hunt", "--phase", ph, handle]
+        return ["bbcli", "brain", "hunt", "--phase", ph, handle]
+
     plan: list[tuple[str, list[str]]] = []
     plan.append(("lock scope",
                  ["/target", "lock", handle]))
-    plan.append(("run recon",
-                 ["bbcli", "brain", "hunt", "--phase", "recon", handle]))
+    plan.append((f"run recon ({mode})",
+                 _recon_argv()))
     plan.append(("triage recon",
                  ["/recon", handle, "--dupcheck"]))
     plan.append(("classify rce candidates",
                  ["/rce", "classify", handle]))
     for ph in phases_arg:
-        plan.append((f"phase {ph}",
-                     ["bbcli", "brain", "hunt", "--phase", ph, handle]))
+        step_argv = _phase_argv(ph)
+        # In cli mode, surface when there's no dedicated CLI runner
+        # for a phase — those still route through bbcli brain hunt
+        # (which uses an LLM). This keeps "mode=cli" honest instead
+        # of silently falling back.
+        suffix = f"({mode})"
+        if mode == "cli" and step_argv[0] == "bbcli":
+            suffix = "(cli→ai fallback)"
+        plan.append((f"phase {ph} {suffix}", step_argv))
     plan.append(("overview",
                  ["/target", "dashboard", handle]))
 
     console.print(f"  [accent]── /run {handle} ──[/] "
-                   f"[muted]{len(plan)} step(s)"
+                   f"[muted]{len(plan)} step(s) · mode={mode}"
                    + (" · DRY-RUN" if dry else "") + "[/]")
     for i, (label, argv) in enumerate(plan, start=1):
-        cmd = " ".join(shlex.quote(a) for a in argv)
-        console.print(f"  [muted]{i:>2}. {label:22s}[/] [accent]{cmd}[/]")
+        # For shell-script runners we stash the basename at argv[0]
+        # and the real path at argv[1] so the plan is readable.
+        if len(argv) >= 2 and argv[0].endswith(".sh"):
+            display = [argv[0]] + argv[2:]
+        else:
+            display = argv
+        cmd = " ".join(shlex.quote(a) for a in display)
+        console.print(f"  [muted]{i:>2}. {label:24s}[/] [accent]{cmd}[/]")
 
     if dry:
         console.print(f"\n  [muted]Dry-run — nothing executed. "
@@ -2982,6 +3079,28 @@ def _handle_run(arg: str, console: Console) -> None:
             inner_cmd = first.lstrip("/")
             inner_arg = " ".join(shlex.quote(a) for a in argv[1:])
             _run_internal(inner_cmd, inner_arg, console)
+        elif first.endswith(".sh"):
+            # Shell-script runner: argv[0]=basename, argv[1]=path,
+            # argv[2:]=real args.
+            full = argv[1:]
+            if not Path(full[0]).is_file():
+                console.print(f"    [err]missing: {full[0]}[/]")
+                continue
+            cmd_shown = " ".join(shlex.quote(a) for a in full)
+            console.print(f"    [muted]$[/] [accent]{cmd_shown}[/]")
+            try:
+                rc = subprocess.run(
+                    full,
+                    cwd=str(Path.home() / "claude-bug-bounty"),
+                    check=False,
+                ).returncode
+            except KeyboardInterrupt:
+                console.print(f"    [err]step {i} cancelled — "
+                               "aborting /run[/]")
+                return
+            if rc != 0:
+                console.print(f"    [muted]step {i} exited rc={rc} — "
+                               "continuing[/]")
         else:
             # External CLI (bbcli). Need the binary.
             if first == "bbcli" and not bbcli_bin:

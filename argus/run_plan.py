@@ -381,8 +381,28 @@ def build_plan(
         argv=["/rce", "classify", handle],
     ))
 
-    # step N: each --phases, picking cli runner or fallback.
+    # Batch nuclei phases: ssrf/lfi/cve-match/cors-misconfig/
+    # subdomain-takeover all dispatch the same nuclei binary with
+    # different -tags. Running them separately boots nuclei N times
+    # (template-load alone takes ~5s each). Collapse into one call
+    # with combined tags — 4-5× faster when the operator selected
+    # three or more of them.
+    if mode == "cli":
+        phases = _batched_nuclei_phases(phases, handle)
+
+    # step N: each phase, picking cli runner or fallback.
     for ph in phases:
+        # Batched-nuclei synthetic phase: name like
+        # "nuclei:ssrf+lfi+cors-misconfig" tells build_plan it's
+        # already resolved; we just emit it directly.
+        if ph.startswith("nuclei:"):
+            steps.append(PlanStep(
+                kind="external",
+                label=f"phase {ph} (cli · batched)",
+                argv=_nuclei_batched_argv(ph, handle),
+            ))
+            continue
+
         if mode == "cli":
             argv = _resolve_cli_runner(ph, handle)
             if argv:
@@ -418,6 +438,90 @@ def build_plan(
         steps=tuple(steps),
         missing_runners=tuple(missing),
     )
+
+
+# -- nuclei batching -----------------------------------------------------
+#
+# Multiple phases use nuclei with different -tags. Boot nuclei once for
+# the whole set — this is a ~4× speedup when the operator picks three
+# or more of ssrf/lfi/cve-match/subdomain-takeover/cors-misconfig.
+#
+# Phases that ONLY nuclei can serve in cli mode (no better runner for
+# that phase). If a phase has a dedicated runner — e.g. takeover has
+# takeover_scanner.sh preferred over nuclei — we don't batch it; the
+# dedicated runner runs on its own.
+_NUCLEI_BATCHABLE: tuple[str, ...] = (
+    "ssrf", "lfi", "cors-misconfig", "cve-match",
+)
+
+# Phase → nuclei -tags value. Keep aligned with _resolve_cli_runner.
+_NUCLEI_TAGS: dict[str, str] = {
+    "ssrf":          "ssrf",
+    "lfi":           "lfi,traversal",
+    "cve-match":     "",   # no -tags; -severity filter does the picking
+    "cors-misconfig": "cors",
+}
+
+
+def _batched_nuclei_phases(phases: list[str], handle: str) -> list[str]:
+    """Collapse batchable nuclei phases into one synthetic
+    `nuclei:tag1+tag2+…` phase name that build_plan emits as a single
+    external step. Non-batchable phases pass through untouched, in
+    order.
+    """
+    if not phases:
+        return phases
+    nuclei = _bin("nuclei", Path.home() / "go" / "bin" / "nuclei")
+    # Only require nuclei at plan time. live-hosts.txt doesn't need
+    # to exist yet — /run chains recon → exploit so it WILL exist by
+    # the time the batched step fires. Gating on it here would skip
+    # batching on the very first /run of a target.
+    if not nuclei:
+        return phases
+    batchable = [p for p in phases if p in _NUCLEI_BATCHABLE]
+    if len(batchable) < 2:
+        return phases
+    other = [p for p in phases if p not in batchable]
+    synthetic = "nuclei:" + "+".join(batchable)
+    # Preserve original relative order: the nuclei batch slots where
+    # the first batchable phase was, non-batchable phases stay in
+    # their original positions (minus the batched ones).
+    out: list[str] = []
+    inserted = False
+    for p in phases:
+        if p in batchable:
+            if not inserted:
+                out.append(synthetic)
+                inserted = True
+        else:
+            out.append(p)
+    return out
+
+
+def _nuclei_batched_argv(synthetic: str, handle: str) -> list[str]:
+    """Build the argv for a `nuclei:tag1+tag2+…` synthetic phase."""
+    tdir = _targets_root() / handle
+    nuclei = _bin("nuclei", Path.home() / "go" / "bin" / "nuclei") \
+                 or "nuclei"
+    live = tdir / "recon" / "live-hosts.txt"
+    findings = tdir / "findings"
+    tag_phase = synthetic.split(":", 1)[1].split("+")
+    tags: list[str] = []
+    include_severity = False
+    for p in tag_phase:
+        v = _NUCLEI_TAGS.get(p, "")
+        if v:
+            tags.append(v)
+        else:
+            # cve-match has no tag — flip -severity instead.
+            include_severity = True
+    argv = ["nuclei", nuclei, "-l", str(live), "-jsonl",
+             "-o", str(findings / "nuclei-batched.jsonl"), "-silent"]
+    if tags:
+        argv.extend(["-tags", ",".join(tags)])
+    if include_severity:
+        argv.extend(["-severity", "medium,high,critical"])
+    return argv
 
 
 # -- journaling ------------------------------------------------------------

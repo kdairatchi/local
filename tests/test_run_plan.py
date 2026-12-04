@@ -243,6 +243,88 @@ def test_apex_resolver_returns_none_for_bare_handle_no_scope(
 # module and drive the pure plan generator with the result.
 
 
+# -- nuclei batching -----------------------------------------------------
+
+
+def test_nuclei_batching_collapses_three_batchable_phases(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """ssrf + lfi + cors-misconfig all run via nuclei. The batcher
+    should collapse them into one synthetic `nuclei:…` phase so
+    nuclei is only booted once.
+
+    Doesn't require live-hosts to exist — batching is a plan-time
+    decision, exec checks file presence."""
+    fake_bin = tmp_path / "bin" / "nuclei"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.touch()
+    monkeypatch.setenv("PATH", str(fake_bin.parent))
+
+    out = run_plan._batched_nuclei_phases(
+        ["xss", "ssrf", "lfi", "cors-misconfig", "rce"], "h",
+    )
+    # xss, rce stay; ssrf+lfi+cors-misconfig collapse into one.
+    joined = "+".join(["ssrf", "lfi", "cors-misconfig"])
+    assert any(p.startswith("nuclei:") for p in out)
+    nuc = [p for p in out if p.startswith("nuclei:")][0]
+    assert "ssrf" in nuc and "lfi" in nuc and "cors-misconfig" in nuc
+    # non-batchable phases preserved in order relative to each other
+    assert out.index("xss") < out.index(nuc)
+    assert out.index(nuc) < out.index("rce")
+
+
+def test_nuclei_batching_skips_when_only_one_batchable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A single ssrf phase should NOT be wrapped in a synthetic name
+    — that would be more complex for zero speedup."""
+    fake_bin = tmp_path / "bin" / "nuclei"
+    fake_bin.parent.mkdir(parents=True)
+    fake_bin.touch()
+    monkeypatch.setenv("PATH", str(fake_bin.parent))
+
+    out = run_plan._batched_nuclei_phases(["xss", "ssrf", "rce"], "h")
+    assert "ssrf" in out
+    assert not any(p.startswith("nuclei:") for p in out)
+
+
+def test_nuclei_batching_skips_when_nuclei_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # No nuclei on PATH, no go/bin fallback.
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+
+    out = run_plan._batched_nuclei_phases(
+        ["ssrf", "lfi", "cors-misconfig"], "h",
+    )
+    assert out == ["ssrf", "lfi", "cors-misconfig"]
+
+
+def test_nuclei_batched_argv_includes_combined_tags(tmp_path: Path) -> None:
+    argv = run_plan._nuclei_batched_argv("nuclei:ssrf+lfi", "h")
+    assert argv[0] == "nuclei"   # sentinel
+    # argv[1] is the binary path; argv[2:] is real flags
+    args = argv[2:]
+    # Must include -tags with both ssrf and lfi
+    tags_idx = args.index("-tags")
+    tags = args[tags_idx + 1]
+    assert "ssrf" in tags and "lfi" in tags
+
+
+def test_nuclei_batched_argv_cve_match_flips_severity(
+    tmp_path: Path,
+) -> None:
+    """cve-match has no tag — it should add -severity medium+ instead."""
+    argv = run_plan._nuclei_batched_argv(
+        "nuclei:ssrf+cve-match", "h",
+    )
+    args = argv[2:]
+    assert "-severity" in args
+    sev_idx = args.index("-severity")
+    assert "medium" in args[sev_idx + 1]
+
+
 def test_auto_pick_dedupes_phases_across_suggestions() -> None:
     """When multiple triggers suggest the same phase, it appears once
     in the resulting --phases list. The /run auto-select path relies

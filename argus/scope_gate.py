@@ -121,6 +121,53 @@ def _load_scope_json(handle: str) -> tuple[list[str], list[str], Path | None]:
     return in_list, out_list, p
 
 
+def extract_mobile_assets(handle: str) -> list[str]:
+    """Pull mobile app store identifiers out of SCOPE.md.
+
+    bbcli's scope_sync.py fills three mobile asset types that get
+    their own `### HEADING` blocks under `## In-scope`:
+
+      ### GOOGLE_PLAY_APP_ID   — package name or play.google URL
+      ### APPLE_STORE_APP_ID   — bundle id or apps.apple URL
+      ### OTHER_APK            — direct APK download URL
+
+    /target lock uses this to seed targets/<h>/apks.txt — closing the
+    "mobile-app phase has no apks.txt bootstrap" gap from /gaps.
+
+    Returns a deduped, order-preserving list of raw identifiers (URL
+    or ID string) without leading backticks or the `· eligible`
+    status suffix that scope_sync writes.
+    """
+    p = TARGETS_ROOT / handle / "SCOPE.md"
+    if not p.exists():
+        return []
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for heading in ("GOOGLE_PLAY_APP_ID", "APPLE_STORE_APP_ID",
+                     "APPLE_STORE", "OTHER_APK", "ANDROID_APP"):
+        m = re.search(
+            rf"(?m)^###\s+{re.escape(heading)}\s*$", text,
+        )
+        if not m:
+            continue
+        start = m.end()
+        m2 = re.search(r"(?m)^#{2,3}\s+", text[start:])
+        end = start + m2.start() if m2 else len(text)
+        for line in text[start:end].splitlines():
+            bm = re.match(r"\s*[-*]\s*`?([^`\s]+)`?", line)
+            if not bm:
+                continue
+            raw = bm.group(1).strip()
+            if raw and raw not in seen:
+                seen.add(raw)
+                out.append(raw)
+    return out
+
+
 def _load_scope_md(handle: str) -> tuple[list[str], list[str], Path | None]:
     """Parse a SCOPE.md into (in_scope, out_of_scope) pattern lists.
 

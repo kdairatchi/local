@@ -61,6 +61,7 @@ COMMANDS = {
     "fingerprint": "tech fingerprint + campaign picker: /fingerprint <handle>. Reads recon output, matches against the tech→phase table (GraphQL/Jenkins/WordPress/Laravel/Node/AWS/OAuth/etc), prints signals + campaigns + a ready-to-paste /run line.",
     "oneliners": "proven bb one-liners: /oneliners · /oneliners <phase> · /oneliners show <id> [<handle>]  (render with target paths substituted) · /oneliners run <id> <handle> --exec  (render + execute in shell). IDs like 'xss/2' are stable across sessions.",
     "multi": "multi-target /run — SMART defaults: /multi <h1> <h2> ...  (auto-picks phases per handle via /fingerprint). Override with --phases or --no-auto. Flags: --mode cli|ai, --dry-run.",
+    "history": "recent /run activity from hunt_journal: /history · /history <handle> · /history --limit N. Groups contiguous steps per target into runs, shows target · steps · status mix · elapsed · phases.",
     "arsenal": "arsenal: /arsenal  (launch Go TUI, 200+ cheats, auto-paste selected)  ·  /arsenal html  (open local 310KB field manual in browser)  ·  /arsenal --search <q>  ·  /arsenal --category <c>  ·  /arsenal --where",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
@@ -134,7 +135,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
       "arsenal", "jsattack", "run", "gaps", "fingerprint", "oneliners",
-      "multi"],
+      "multi", "history"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -1144,6 +1145,24 @@ def _target_lock(handle: str, console: Console) -> None:
     console.print(f"  [muted]in-scope: {len(in_list)} · "
                    f"out-of-scope: {len(out_list)} · "
                    f"source: {src.name if src else '?'}[/]")
+
+    # Bootstrap apks.txt from mobile asset blocks — closes the
+    # "mobile-app phase has no apks.txt bootstrap" gap. We pull
+    # GOOGLE_PLAY_APP_ID / APPLE_STORE / OTHER_APK heading sections
+    # out of SCOPE.md and write them one-per-line.
+    mobile_assets = scope_gate.extract_mobile_assets(handle)
+    if mobile_assets:
+        apks_path = tdir / "apks.txt"
+        if not apks_path.exists() or not apks_path.read_text().strip():
+            apks_path.write_text("\n".join(mobile_assets) + "\n")
+            console.print(f"  [ok]apks.txt[/] [muted]→ {apks_path} "
+                           f"({len(mobile_assets)} mobile asset(s) "
+                           "seeded — unblocks mobile-app phase)[/]")
+        else:
+            console.print(f"  [muted]apks.txt exists · "
+                           f"{len(mobile_assets)} mobile asset(s) in "
+                           "scope (not overwriting)[/]")
+
     console.print(f"  [muted]Next: [accent]/scope check {handle} "
                    "<host>[/] [muted]to verify any host against the "
                    "locked gate.[/]")
@@ -3643,6 +3662,149 @@ def _oneliners_render(
     console.print(f"  {status}")
 
 
+def _handle_history(arg: str, console: Console) -> None:
+    """/history [<handle>] [--limit N]
+
+    Read ~/.claude-bug-bounty/hunt_journal.jsonl, group rows with
+    kind=run-step by (target, approximate timestamp), and surface
+    recent /run invocations: target · phases · step counts · elapsed
+    · status mix. No <handle> → every target; <handle> → filter.
+
+    Groups runs by target + a 3-minute window on the first step's ts
+    (cheap clustering — a single /run writes its steps in one burst).
+    """
+    import json as _json
+    from argus.run_plan import HUNT_JOURNAL
+
+    tokens = arg.split() if arg else []
+    handle: str | None = None
+    limit = 15
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--limit" and i + 1 < len(tokens):
+            try:
+                limit = max(1, min(200, int(tokens[i + 1])))
+            except ValueError:
+                console.print(f"  [err]--limit expects int[/]")
+                return
+            i += 2
+        elif t.startswith("--"):
+            console.print(f"  [err]Unknown flag: {t}[/]")
+            return
+        else:
+            handle = t.strip().lower()
+            i += 1
+
+    if not HUNT_JOURNAL.exists():
+        console.print(f"  [muted]No journal yet at {HUNT_JOURNAL}. "
+                       "Run [accent]/run <h>[/] [muted]to populate it.[/]")
+        return
+
+    rows: list[dict] = []
+    try:
+        with HUNT_JOURNAL.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = _json.loads(line)
+                except _json.JSONDecodeError:
+                    continue
+                if row.get("kind") != "run-step":
+                    continue
+                if handle and row.get("target", "").lower() != handle:
+                    continue
+                rows.append(row)
+    except OSError as e:
+        console.print(f"  [err]Journal read failed: {e}[/]")
+        return
+
+    if not rows:
+        suffix = f" for {handle}" if handle else ""
+        console.print(f"  [muted]No /run activity{suffix} in journal yet.[/]")
+        return
+
+    # Cluster into runs: contiguous steps per target with no 180s gap
+    # between adjacent timestamps count as one run.
+    rows.sort(key=lambda r: (r.get("ts", ""), r.get("step_index", 0)))
+
+    def _parse_ts(s: str) -> float:
+        try:
+            return time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+        except (ValueError, TypeError):
+            return 0.0
+
+    runs: list[dict] = []
+    for r in rows:
+        t_now = _parse_ts(r.get("ts", ""))
+        matched = None
+        for run in reversed(runs):
+            if run["target"] != r["target"]:
+                continue
+            if abs(t_now - run["last_ts"]) <= 600:  # 10-min window
+                matched = run
+                break
+        if matched is None:
+            matched = {
+                "target": r.get("target", "?"),
+                "start_ts": r.get("ts", ""),
+                "last_ts": t_now,
+                "steps": [],
+                "statuses": {"ok": 0, "fail": 0, "skip": 0},
+                "elapsed": 0.0,
+                "phase_labels": [],
+            }
+            runs.append(matched)
+        matched["steps"].append(r)
+        matched["last_ts"] = t_now
+        matched["statuses"][r.get("status", "ok")] = \
+            matched["statuses"].get(r.get("status", "ok"), 0) + 1
+        matched["elapsed"] += float(r.get("elapsed_sec", 0.0))
+        lbl = r.get("step_label", "")
+        if lbl.startswith("phase "):
+            # strip the "(cli)" / "(ai)" / "(cli→ai fallback)" suffix
+            name = lbl[len("phase "):].split(" (")[0]
+            if name not in matched["phase_labels"]:
+                matched["phase_labels"].append(name)
+
+    runs.sort(key=lambda r: r["start_ts"], reverse=True)
+    runs = runs[:limit]
+
+    suffix = f" · filter: [accent]{handle}[/]" if handle else ""
+    console.print(Padding(Panel(
+        f"[accent]/history[/] · [muted]{len(runs)} run(s){suffix}[/]",
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+
+    t = Table(box=None, padding=(0, 1), expand=True, show_header=True)
+    t.add_column("when", style="muted", width=19)
+    t.add_column("target", style="accent", max_width=16)
+    t.add_column("steps", style="muted", justify="right", width=6)
+    t.add_column("status", width=15)
+    t.add_column("elapsed", style="muted", justify="right", width=8)
+    t.add_column("phases", style="ok", overflow="fold")
+    for run in runs:
+        statuses = run["statuses"]
+        status_str = (
+            f"[ok]{statuses.get('ok', 0)}[/]·"
+            f"[err]{statuses.get('fail', 0)}[/]·"
+            f"[muted]{statuses.get('skip', 0)}[/]"
+        )
+        t.add_row(
+            run["start_ts"][:19].replace("T", " "),
+            run["target"],
+            str(len(run["steps"])),
+            status_str,
+            f"{run['elapsed']:4.1f}s",
+            ", ".join(run["phase_labels"]) or "-",
+        )
+    console.print(Padding(t, (0, 0, 0, 4)))
+    console.print(f"  [muted]Filter: /history <handle>  ·  "
+                   "More rows: /history --limit N[/]")
+
+
 def _handle_multi(arg: str, console: Console) -> None:
     """/multi <handle1> [<handle2> ...] [--phases a,b,c]
              [--mode cli|ai] [--dry-run] [--auto]
@@ -5776,6 +5938,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_oneliners(arg, console)
     elif cmd == "multi":
         _handle_multi(arg, console)
+    elif cmd == "history":
+        _handle_history(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

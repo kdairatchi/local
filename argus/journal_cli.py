@@ -133,8 +133,9 @@ def _cmd_capture(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(
         prog="argus-journal",
-        description="Read-only journal-mining surface for argus. "
-                    "No REPL, no LLM, suitable for cron and CI.",
+        description="Journal and evidence utility for argus. Most commands are "
+                    "read-only; gc and capture write local state. No REPL or LLM, "
+                    "suitable for cron and CI.",
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 

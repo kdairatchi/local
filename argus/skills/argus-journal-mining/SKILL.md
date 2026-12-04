@@ -1,6 +1,6 @@
 ---
 name: argus-journal-mining
-description: Argus's journal-mining surface — cross-target digest, non-biased target picker, 30-day per-target retro, integrity check, garbage collection. Reach for these when deciding what to hunt next, when a session wants context on past work against a target, or when the shared v2 journal needs maintenance. Exposed three ways — in-REPL slash commands, direct tool calls (bbcli, rscan, bbcli_last_output), and a stdio MCP server (`argus --mcp`) with four read-only tools.
+description: Argus's journal-mining surface — cross-target digest, non-biased target picker, 30-day per-target retro, integrity check, garbage collection. Reach for these when deciding what to hunt next, when a session wants context on past work against a target, or when the shared v2 journal needs maintenance. Exposed three ways — in-REPL slash commands, direct tool calls (bbcli, rscan, bbcli_last_output), and a ten-tool stdio MCP server (`argus --mcp`).
 ---
 
 # argus-journal-mining
@@ -48,7 +48,8 @@ write to the journal.
 
 ### 3. MCP stdio server — `argus --mcp`
 
-Four read-only tools for Claude Code / Claude Desktop:
+Ten tools for Claude Code / Claude Desktop. Eight are read-only; capture and
+evidence deletion mutate local evidence state:
 
 ```json
 {
@@ -65,6 +66,12 @@ Four read-only tools for Claude Code / Claude Desktop:
 | `argus_pick(limit=10)` | Picker top-N with scores |
 | `argus_retro(handle)` | 30-day retro JSON |
 | `argus_journal_check()` | Integrity scan JSON |
+| `argus_evidence_list(handle?)` | Evidence buckets for one or all handles |
+| `argus_scope_diff(handle)` | Live scope compared with its last snapshot |
+| `argus_lab_list()` | Discovered local labs |
+| `argus_workflow_list()` | Installed workflow files |
+| `argus_capture(handle, title, ...)` | Create a bucket and mirror its journal row (write) |
+| `argus_evidence_delete(handle, finding_id, reason?)` | Add a recoverable tombstone (write) |
 
 ## Standalone CLI — `argus-journal`
 

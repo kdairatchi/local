@@ -1,6 +1,6 @@
 # sift 🜛
 
-**A local coding & pentest agent — journal-aware, bbcli-integrated, three backends, nine MCP tools.**
+**A local coding & pentest agent — journal-aware, bbcli-integrated, two backends, ten MCP tools.**
 
 ```
   ╱╲    S I F T  · hunt the surface that already paid
@@ -10,7 +10,7 @@
 
 > Forked from [Faiyaz Ahmad's Argus](https://youtube.com/c/BePracticalTech) — the hundred-eyed
 > watchman. **sift** takes that chassis and turns it into a bug-bounty hunter's daily driver:
-> tight bbcli integration, shared v2 journal, nine MCP tools, three LLM backends, a smart
+> tight bbcli integration, shared v2 journal, ten MCP tools, two LLM backends, a smart
 > engine router, and the full hunt loop from scope → recon → capture → retest → report wired
 > through one REPL. Everything still runs locally.
 
@@ -23,7 +23,7 @@
 | llama.cpp only | **llama · lmstudio** (auto-detect, auto-swap URL) |
 | Coding agent | **Coding + pentest** (switchable profile, workflow-aware) |
 | No workspace integration | **bbcli-mode** · shared v2 journal · scope snapshots · pilot campaigns |
-| Pure REPL | REPL **plus** 9 MCP stdio tools (Claude Code / Desktop can drive it) |
+| Pure REPL | REPL **plus** 10 MCP stdio tools (Claude Code / Desktop can drive it) |
 | No evidence surface | **Evidence buckets** + HAR replay + journal mirror |
 | — | **Smart engine router** picks phase+runtime from retro state |
 | — | **/dashboard, /capture, /import, /target, /smart** |
@@ -31,7 +31,7 @@
 | — | **Starter packs** (hooks, workflows, user slash commands) |
 | — | **AGENTS.md autoload** with `@file` refs |
 
-**179 tests pass.** 25 commits of additions on top of the upstream baseline.
+The regression suite runs with `uv run pytest`.
 
 ## Install
 
@@ -43,7 +43,7 @@ uv tool install . --force
 
 That installs **four binaries** to `~/.local/bin`:
 - `sift` — main REPL + CLI
-- `sift-journal` — read-only journal mining (digest, pick, retro, check, gc, mcp, capture)
+- `sift-journal` — journal/evidence utility (most commands read-only; `gc` and `capture` write)
 - `argus`, `argus-journal` — back-compat aliases (same code)
 
 Now `sift` is callable from anywhere — from `~/reaStudio`, from `~/claude-bug-bounty`, from a
@@ -114,12 +114,13 @@ sift
   top techniques: brain:claude ×52 · rscan ×44 · bbcli-dedup ×19
 ```
 
-## Slash commands — 99 and counting
+## Slash commands
 
 Grouped in `/help`. The highlights:
 
 **Hunt cycle**
 - `/target add|list|show` — scaffold `~/claude-bug-bounty/targets/<handle>/`
+- `/csv <path>` — import a scope CSV (HackerOne `scopes_for_<h>_at_*.csv`, Bugcrowd, Intigriti); auto-detects handle from filename, merges into SCOPE.md preserving human sections, writes `scope/scope.json`
 - `/smart <handle> [--run]` — router picks phase + runtime from retro state
 - `/cvss <vector>` — pure-Python CVSS 3.1 Base
 - `/scope diff <handle>` — live vs. last snapshot
@@ -146,7 +147,7 @@ Grouped in `/help`. The highlights:
 - `/review` — adversarial self-review of the last assistant turn
 - `/doctor` — health sheet with starter-pack presence
 
-## MCP tools (9) — Claude Code / Desktop bridge
+## MCP tools (10) — Claude Code / Desktop bridge
 
 ```jsonc
 // ~/.config/Claude/claude_desktop_config.json
@@ -170,6 +171,7 @@ The server exposes:
 | `argus_lab_list` | read | Discovered labs |
 | `argus_workflow_list` | read | Installed `.wf` files |
 | **`argus_capture`** | **write** | Create bucket + mirror journal row |
+| **`argus_evidence_delete`** | **write** | Add a recoverable tombstone to an evidence bucket |
 
 Tool names stay `argus_*` for back-compat with existing Claude Code configs.
 
@@ -221,7 +223,7 @@ When unsure which class to try next, run /retro <handle>.
 git clone https://github.com/kdairatchi/local ~/local
 cd ~/local
 uv sync
-uv run pytest tests/      # 179 pass
+uv run pytest tests/
 
 # Global install (what you want 99% of the time)
 uv tool install . --force
@@ -237,7 +239,8 @@ internally — importing continues to work without changes.
 
 ## License
 
-Same as upstream Argus. See `LICENSE`.
+This repository does not currently include a license file. Do not assume reuse rights until
+the upstream terms are verified and an applicable license is added.
 
 ## Tests
 

@@ -10,9 +10,9 @@ Why this exists:
   journal-mining view.
 
 Scope deliberately narrow:
-  Read-only. No `auto start`, no `campaign`, no finding writes. The
-  pilot owns writes to the journal; this server only serves what the
-  pilot has already produced.
+  No `auto start` or `campaign`. Most tools are read-only; `argus_capture`
+  creates an evidence bucket and journal row, while `argus_evidence_delete`
+  adds a recoverable tombstone to an existing bucket.
 
 Launch:
   argus --mcp         # runs stdio MCP server, waits for host handshake
@@ -21,14 +21,13 @@ Launch:
 
 Protocol: minimal subset of the MCP spec — initialize, tools/list,
 tools/call. Transport: newline-delimited JSON on stdin/stdout. No SSE,
-no notifications, no resources — the four tools below are the surface.
+no notifications or resources — the ten tools below are the surface.
 """
 
 from __future__ import annotations
 
 import json
 import sys
-import traceback
 from typing import Any
 
 
@@ -352,7 +351,7 @@ TOOLS = {
         "fn": _tool_capture,
         "schema": {
             "description": "Create an evidence bucket for a finding + "
-                           "mirror a journal row. Only MCP write-tool. "
+                           "mirror a journal row. One of two MCP write-tools. "
                            "Pass handle + title (required), severity "
                            "(critical|high|medium|low|info, default "
                            "medium), vuln_class, optional notes text "
@@ -386,7 +385,11 @@ TOOLS = {
                 "type": "object",
                 "properties": {
                     "handle": {"type": "string"},
-                    "finding_id": {"type": "string"},
+                    "finding_id": {
+                        "type": "string",
+                        "pattern": "^[a-f0-9]{6}$",
+                        "description": "Six-character lowercase hexadecimal finding id.",
+                    },
                     "reason": {"type": "string"},
                 },
                 "required": ["handle", "finding_id"],
@@ -472,7 +475,6 @@ def serve() -> int:
             sys.stdout.write(_reply(id_, error={
                 "code": -32603,
                 "message": f"{type(e).__name__}: {e}",
-                "data": traceback.format_exc(limit=3),
             }) + "\n")
         sys.stdout.flush()
     return 0

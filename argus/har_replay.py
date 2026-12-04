@@ -142,9 +142,13 @@ def replay(handle: str, finding_id: str,
     Returns a ReplayReport. Empty entries list = either no HAR or an
     unparseable one; the caller prints a clear message either way.
     """
-    from argus.evidence import EVIDENCE_ROOT, _slugify
+    from argus.evidence import EVIDENCE_ROOT, _slugify, validate_finding_id
     root = evidence_root or EVIDENCE_ROOT
-    bucket = root / _slugify(handle) / finding_id
+    finding_id = validate_finding_id(finding_id)
+    handle_root = (root / _slugify(handle)).resolve()
+    bucket = (handle_root / finding_id).resolve()
+    if not bucket.is_relative_to(handle_root):
+        raise ValueError("evidence bucket must remain within the handle directory")
     har = bucket / "request.har"
     report = ReplayReport(handle=handle, finding_id=finding_id, har_path=har)
     if not har.exists():

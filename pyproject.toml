@@ -1,7 +1,7 @@
 [project]
 name = "sift"
 version = "0.2.0"
-description = "sift — a local coding & pentest agent (llama.cpp / LM Studio / exo). Tight bbcli integration, journal-aware."
+description = "sift — a local coding & pentest agent (llama.cpp / LM Studio). Tight bbcli integration, journal-aware."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

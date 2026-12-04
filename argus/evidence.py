@@ -41,6 +41,7 @@ from pathlib import Path
 EVIDENCE_ROOT = Path.home() / ".argus" / "evidence"
 
 _SLUG_RE = re.compile(r"[^a-z0-9-]+")
+_FINDING_ID_RE = re.compile(r"^[a-f0-9]{6}$")
 
 
 def _slugify(handle: str) -> str:
@@ -51,6 +52,13 @@ def _slugify(handle: str) -> str:
 def new_finding_id() -> str:
     """Short base36-ish slug — 6 chars, lowercase, url-safe."""
     return secrets.token_hex(3)  # 6 hex chars; good enough as a per-day id
+
+
+def validate_finding_id(finding_id: str) -> str:
+    """Return a canonical finding id or reject unsafe/external input."""
+    if not isinstance(finding_id, str) or not _FINDING_ID_RE.fullmatch(finding_id):
+        raise ValueError("finding_id must be exactly 6 lowercase hexadecimal characters")
+    return finding_id
 
 
 @dataclass
@@ -65,7 +73,8 @@ class Finding:
     ts: float = field(default_factory=time.time)
 
     def bucket(self, root: Path | None = None) -> Path:
-        return (root or EVIDENCE_ROOT) / _slugify(self.handle) / self.finding_id
+        finding_id = validate_finding_id(self.finding_id)
+        return (root or EVIDENCE_ROOT) / _slugify(self.handle) / finding_id
 
     def meta(self) -> dict:
         return {
@@ -120,7 +129,8 @@ def create_bucket(handle: str, finding_id: str | None = None,
     row to the shared v2 journal so the retro and picker see it. This
     closes the loop between /evidence and /auto report — a bucket
     created today shows up in tomorrow's /digest."""
-    finding_id = finding_id or new_finding_id()
+    finding_id = new_finding_id() if finding_id is None else finding_id
+    finding_id = validate_finding_id(finding_id)
     f = Finding(handle=handle, finding_id=finding_id, severity=severity,
                  vuln_class=vuln_class, title=title)
     b = f.bucket(root)
@@ -137,6 +147,9 @@ def capture(finding: Finding, name: str, payload: bytes | str,
     `name` is the file name (request.har, response.html, screenshot.png, …);
     `payload` is bytes or str. A unique suffix is appended if the name
     already exists."""
+    if (not isinstance(name, str) or not name or name in {".", ".."}
+            or "/" in name or "\\" in name or Path(name).is_absolute()):
+        raise ValueError("evidence name must be a single file name")
     b = finding.bucket(root)
     b.mkdir(parents=True, exist_ok=True)
     target = b / name
@@ -164,7 +177,11 @@ def mark_deleted(handle: str, finding_id: str,
     Returns the tombstone path or None if the bucket doesn't exist.
     """
     root = root or EVIDENCE_ROOT
-    bucket = root / _slugify(handle) / finding_id
+    finding_id = validate_finding_id(finding_id)
+    handle_root = (root / _slugify(handle)).resolve()
+    bucket = (handle_root / finding_id).resolve()
+    if not bucket.is_relative_to(handle_root):
+        raise ValueError("evidence bucket must remain within the handle directory")
     if not bucket.exists():
         return None
     tomb = bucket / "_deleted.json"

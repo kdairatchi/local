@@ -915,15 +915,25 @@ def _har_fixture(bucket: Path, url: str, method: str = "GET",
 def test_har_replay_empty_on_missing_har(tmp_path, monkeypatch):
     from argus import har_replay, evidence
     monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path)
-    report = har_replay.replay("missing", "none")
+    report = har_replay.replay("missing", "abcdef")
     assert report.entries == []
+
+
+def test_har_replay_rejects_finding_id_path_traversal(tmp_path):
+    from argus import har_replay
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "request.har").write_text(json.dumps({"log": {"entries": []}}))
+
+    with pytest.raises(ValueError, match="6 lowercase hexadecimal"):
+        har_replay.replay("acme", "../../../outside", evidence_root=tmp_path / "ev")
 
 
 def test_har_replay_classify_still_live(tmp_path, monkeypatch):
     """Monkeypatch _replay_one so we don't actually open a network socket."""
     from argus import har_replay, evidence
     monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path)
-    bucket = tmp_path / evidence._slugify("x") / "abc"
+    bucket = tmp_path / evidence._slugify("x") / "abc123"
     _har_fixture(bucket, "https://example.com/vuln", prev_status=200,
                   prev_body="exploited")
 
@@ -935,7 +945,7 @@ def test_har_replay_classify_still_live(tmp_path, monkeypatch):
             body_similarity=0.99, verdict="still-live",
         )
     monkeypatch.setattr(har_replay, "_replay_one", fake_replay)
-    report = har_replay.replay("x", "abc")
+    report = har_replay.replay("x", "abc123")
     assert len(report.entries) == 1
     assert report.entries[0].verdict == "still-live"
 
@@ -1253,6 +1263,21 @@ def test_evidence_capture_file_handles_dupe_names(tmp_path):
     assert p1 != p2
     assert p1.name == "screenshot.png"
     assert p2.name == "screenshot-1.png"
+
+
+@pytest.mark.parametrize("name", ["../escape", "subdir/file", r"subdir\file", "", ".."])
+def test_evidence_capture_rejects_unsafe_names(tmp_path, name):
+    from argus import evidence
+    f = evidence.create_bucket("mapbox", root=tmp_path)
+    with pytest.raises(ValueError, match="single file name"):
+        evidence.capture(f, name, "payload", root=tmp_path)
+
+
+@pytest.mark.parametrize("finding_id", ["../abc", "ABC123", "abc12", "abc1234", ""])
+def test_evidence_rejects_invalid_finding_ids(tmp_path, finding_id):
+    from argus import evidence
+    with pytest.raises(ValueError, match="6 lowercase hexadecimal"):
+        evidence.create_bucket("mapbox", finding_id=finding_id, root=tmp_path)
 
 
 def test_evidence_list_for_handle_returns_all(tmp_path):
@@ -1662,6 +1687,63 @@ def test_mcp_evidence_delete_requires_both_ids():
     with pytest.raises(ValueError, match="handle and finding_id"):
         _handle("tools/call", {"name": "argus_evidence_delete",
                                  "arguments": {"handle": "acme"}})
+
+
+def test_mcp_evidence_delete_rejects_path_traversal(tmp_path, monkeypatch):
+    from argus import evidence
+    from argus.mcp_server import _handle
+    root = tmp_path / "ev"
+    (root / "acme").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", root)
+
+    with pytest.raises(ValueError, match="6 lowercase hexadecimal"):
+        _handle("tools/call", {"name": "argus_evidence_delete",
+                                 "arguments": {
+                                     "handle": "acme",
+                                     "finding_id": "../../../outside",
+                                 }})
+
+    assert not (outside / "_deleted.json").exists()
+
+
+def test_mcp_evidence_delete_valid_missing_id_is_not_found(tmp_path, monkeypatch):
+    from argus import evidence
+    from argus.mcp_server import _handle
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    res = _handle("tools/call", {"name": "argus_evidence_delete",
+                                   "arguments": {
+                                       "handle": "acme",
+                                       "finding_id": "abcdef",
+                                   }})
+    body = json.loads(res["content"][0]["text"])
+    assert body["deleted"] is False
+    assert body["tombstone"] is None
+
+
+def test_mcp_server_validation_error_omits_traceback(monkeypatch):
+    import io
+    from argus import mcp_server
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "argus_evidence_delete",
+            "arguments": {"handle": "acme", "finding_id": "../escape"},
+        },
+    }
+    stdin = io.StringIO(json.dumps(request) + "\n")
+    stdout = io.StringIO()
+    monkeypatch.setattr(mcp_server.sys, "stdin", stdin)
+    monkeypatch.setattr(mcp_server.sys, "stdout", stdout)
+
+    assert mcp_server.serve() == 0
+    response = json.loads(stdout.getvalue())
+    assert response["error"]["code"] == -32603
+    assert "6 lowercase hexadecimal" in response["error"]["message"]
+    assert "data" not in response["error"]
 
 
 def test_mcp_capture_missing_title_raises():

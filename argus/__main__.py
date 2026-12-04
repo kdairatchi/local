@@ -3442,7 +3442,7 @@ def main() -> None:
         _prog_name = "sift"
     ap = argparse.ArgumentParser(
         prog=_prog_name,
-        description="sift — local coding & pentest agent (llama · lmstudio · exo)")
+        description="sift — local coding & pentest agent (llama · lmstudio)")
     ap.add_argument("--version", action="version",
                      version=f"{_prog_name} {__version__}")
     ap.add_argument("-p", "--prompt", help="run one prompt non-interactively, then exit")
@@ -3484,9 +3484,8 @@ def main() -> None:
                     help="scan the journal for malformed rows, schema-version mismatches, "
                          "and impossible timestamps. Exit 0 if clean, 1 if any issues.")
     ap.add_argument("--mcp", action="store_true",
-                    help="run the minimal MCP stdio server (argus_digest / argus_pick / "
-                         "argus_retro / argus_journal_check). Listens on stdin, replies "
-                         "on stdout. Exits on EOF.")
+                    help="run the ten-tool MCP stdio server. Listens on stdin, "
+                         "replies on stdout, and exits on EOF.")
     ap.add_argument("--effort", choices=EFFORT_LEVELS, help="reasoning effort")
     ap.add_argument("--profile", choices=list(PROFILES), help="role preset (default from config)")
     ap.add_argument("--config", type=Path, help="config file (default ~/.argus/config.toml)")

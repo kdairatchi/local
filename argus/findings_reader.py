@@ -204,6 +204,74 @@ def _parse_commix_log(path: Path) -> list[FindingRow]:
     return out
 
 
+def _parse_hunt_binary_json(path: Path) -> list[FindingRow]:
+    """Parse hunt_binary.py output (--output <path>).
+
+    The schema is kdairatchi's own: a top-level dict with keys
+    `findings`, `crashes`, `chain`, `score`. Each findings row has
+    `title`, `severity`, `impact`, `binary`, `evidence`. We extract
+    findings + crashes (each crash → one FindingRow at severity
+    'high' until the operator triages).
+    """
+    out: list[FindingRow] = []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    for row in data.get("findings") or []:
+        if not isinstance(row, dict):
+            continue
+        out.append(FindingRow(
+            source_file=path.name, tool="hunt_binary",
+            severity=str(row.get("severity") or "unknown").lower(),
+            name=str(row.get("title") or row.get("name")
+                       or "binary-finding"),
+            target=str(row.get("binary") or row.get("path") or ""),
+        ))
+    for row in data.get("crashes") or []:
+        if not isinstance(row, dict):
+            continue
+        out.append(FindingRow(
+            source_file=path.name, tool="hunt_binary",
+            severity="high",
+            name=f"crash cluster: {row.get('signal', 'unknown signal')}",
+            target=str(row.get("binary") or row.get("input") or ""),
+        ))
+    return out
+
+
+def _parse_gw2_arsenal_json(path: Path) -> list[FindingRow]:
+    """Parse gw2-arsenal output — kdairatchi's own shape.
+
+    Expected: top-level dict with `findings` (list) or `issues`
+    (list). Minimum fields `title` + `severity`; optionally
+    `target` / `module`.
+    """
+    out: list[FindingRow] = []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return out
+    rows = []
+    if isinstance(data, dict):
+        rows = data.get("findings") or data.get("issues") or []
+    elif isinstance(data, list):
+        rows = data
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        out.append(FindingRow(
+            source_file=path.name, tool="gw2-arsenal",
+            severity=str(row.get("severity") or "unknown").lower(),
+            name=str(row.get("title") or row.get("name")
+                       or "gw2-arsenal-finding"),
+            target=str(row.get("target") or row.get("module") or ""),
+        ))
+    return out
+
+
 def _parse_semgrep_json(path: Path) -> list[FindingRow]:
     out: list[FindingRow] = []
     try:
@@ -288,6 +356,18 @@ def read(handle: str) -> FindingsReport:
             bucket = _b("semgrep")
             bucket.files_scanned += 1
             bucket.findings.extend(_parse_semgrep_json(path))
+
+        # hunt_binary.py output (binary surface)
+        for path in sorted(root.glob("hunt_binary*.json")):
+            bucket = _b("hunt_binary")
+            bucket.files_scanned += 1
+            bucket.findings.extend(_parse_hunt_binary_json(path))
+
+        # gw2-arsenal output (binary / game surface)
+        for path in sorted(root.glob("gw2-arsenal*.json")):
+            bucket = _b("gw2-arsenal")
+            bucket.files_scanned += 1
+            bucket.findings.extend(_parse_gw2_arsenal_json(path))
 
     rep.buckets = sorted(buckets.values(), key=lambda b: b.tool)
     rep.total = sum(len(b.findings) for b in rep.buckets)

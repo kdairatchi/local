@@ -224,6 +224,55 @@ def test_severity_order_unknown_sorts_last() -> None:
     assert fr.severity_order("bananas") == fr.severity_order("unknown")
 
 
+def test_hunt_binary_findings_parsed(tree: Path) -> None:
+    (tree / "hunt_binary.json").write_text(json.dumps({
+        "findings": [
+            {"title": "DLL hijack via uxtheme",
+              "severity": "high",
+              "binary": "C:/Program Files/App/app.exe"},
+            {"title": "unsigned update endpoint",
+              "severity": "medium",
+              "binary": "updater.exe"},
+        ],
+        "crashes": [
+            {"signal": "SIGSEGV", "binary": "parser.exe",
+              "input": "crash-input-01"},
+        ],
+    }))
+    rep = fr.read("h")
+    hb = next(b for b in rep.buckets if b.tool == "hunt_binary")
+    assert len(hb.findings) == 3
+    # crash cluster becomes a finding at severity high
+    sev_map = {f.severity for f in hb.findings}
+    assert "high" in sev_map
+    assert any("SIGSEGV" in f.name for f in hb.findings)
+
+
+def test_gw2_arsenal_findings_parsed(tree: Path) -> None:
+    (tree / "gw2-arsenal.json").write_text(json.dumps({
+        "findings": [
+            {"title": "memory patch via DX11 hook",
+              "severity": "high",
+              "target": "Gw2-64.exe"},
+        ],
+    }))
+    rep = fr.read("h")
+    g = next(b for b in rep.buckets if b.tool == "gw2-arsenal")
+    assert len(g.findings) == 1
+    assert g.findings[0].severity == "high"
+
+
+def test_gw2_arsenal_tolerates_list_shape(tree: Path) -> None:
+    """When gw2-arsenal emits a bare JSON array, read it."""
+    (tree / "gw2-arsenal.json").write_text(json.dumps([
+        {"title": "a", "severity": "medium"},
+        {"title": "b", "severity": "low"},
+    ]))
+    rep = fr.read("h")
+    g = next(b for b in rep.buckets if b.tool == "gw2-arsenal")
+    assert len(g.findings) == 2
+
+
 def test_reads_from_both_sift_and_bbcli_roots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

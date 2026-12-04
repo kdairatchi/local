@@ -168,6 +168,52 @@ def extract_mobile_assets(handle: str) -> list[str]:
     return out
 
 
+def extract_binary_assets(handle: str) -> list[str]:
+    """Pull binary / executable identifiers out of SCOPE.md.
+
+    Harvests asset paths and download URLs from these headings
+    under `## In-scope`:
+
+      ### EXECUTABLE         — .exe / .dmg / .pkg / .msi / .appimage path or URL
+      ### BINARY             — generic shipped binary (ELF)
+      ### DOWNLOADABLE       — bbcli-side convention for installers
+      ### FIRMWARE           — .bin firmware image path
+      ### OTHER_BIN          — catch-all binary identifier
+      ### DESKTOP_APP        — desktop-client identifier
+
+    /target lock uses this to seed ~/.argus/runs/<h>/binaries.txt —
+    the mirror of apks.txt for the binary surface.
+    """
+    p = TARGETS_ROOT / handle / "SCOPE.md"
+    if not p.exists():
+        return []
+    try:
+        text = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for heading in ("EXECUTABLE", "BINARY", "DOWNLOADABLE",
+                      "FIRMWARE", "OTHER_BIN", "DESKTOP_APP"):
+        m = re.search(
+            rf"(?m)^###\s+{re.escape(heading)}\s*$", text,
+        )
+        if not m:
+            continue
+        start = m.end()
+        m2 = re.search(r"(?m)^#{2,3}\s+", text[start:])
+        end = start + m2.start() if m2 else len(text)
+        for line in text[start:end].splitlines():
+            bm = re.match(r"\s*[-*]\s*`?([^`\s]+)`?", line)
+            if not bm:
+                continue
+            raw = bm.group(1).strip()
+            if raw and raw not in seen:
+                seen.add(raw)
+                out.append(raw)
+    return out
+
+
 def _load_scope_md(handle: str) -> tuple[list[str], list[str], Path | None]:
     """Parse a SCOPE.md into (in_scope, out_of_scope) pattern lists.
 

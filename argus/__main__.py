@@ -1149,25 +1149,30 @@ def _target_lock(handle: str, console: Console) -> None:
                    f"out-of-scope: {len(out_list)} · "
                    f"source: {src.name if src else '?'}[/]")
 
-    # Bootstrap apks.txt from mobile asset blocks — closes the
-    # "mobile-app phase has no apks.txt bootstrap" gap. Writes under
-    # sift's own runs dir (~/.argus/runs/<h>/), NOT bbcli's
-    # targets/<h>/. We pull GOOGLE_PLAY_APP_ID / APPLE_STORE /
-    # OTHER_APK heading sections out of SCOPE.md and write them
-    # one-per-line.
-    mobile_assets = scope_gate.extract_mobile_assets(handle)
-    if mobile_assets:
-        from argus import paths as sift_paths
-        apks_path = sift_paths.runs_root(handle) / "apks.txt"
-        if not apks_path.exists() or not apks_path.read_text().strip():
-            apks_path.write_text("\n".join(mobile_assets) + "\n")
-            console.print(f"  [ok]apks.txt[/] [muted]→ {apks_path} "
-                           f"({len(mobile_assets)} mobile asset(s) "
-                           "seeded — unblocks mobile-app phase)[/]")
+    # Bootstrap apks.txt and binaries.txt from SCOPE.md asset
+    # blocks. Both land under sift's own runs dir, not bbcli's
+    # targets/<h>/, and both are the input lists their respective
+    # phases (mobile-app, binary-*) consume.
+    from argus import paths as sift_paths
+
+    def _seed(name: str, assets: list[str], label: str) -> None:
+        if not assets:
+            return
+        dst = sift_paths.runs_root(handle) / name
+        if not dst.exists() or not dst.read_text().strip():
+            dst.write_text("\n".join(assets) + "\n")
+            console.print(f"  [ok]{name}[/] [muted]→ {dst} "
+                           f"({len(assets)} {label} asset(s) seeded — "
+                           f"unblocks {label} phase)[/]")
         else:
-            console.print(f"  [muted]apks.txt exists at {apks_path} · "
-                           f"{len(mobile_assets)} mobile asset(s) in "
-                           "scope (not overwriting)[/]")
+            console.print(f"  [muted]{name} exists at {dst} · "
+                           f"{len(assets)} {label} asset(s) in scope "
+                           "(not overwriting)[/]")
+
+    _seed("apks.txt", scope_gate.extract_mobile_assets(handle),
+            "mobile-app")
+    _seed("binaries.txt", scope_gate.extract_binary_assets(handle),
+            "binary")
 
     console.print(f"  [muted]Next: [accent]/scope check {handle} "
                    "<host>[/] [muted]to verify any host against the "
@@ -4049,6 +4054,10 @@ def _handle_next(arg: str, console: Console) -> None:
         # +5 if no runs yet (fresh surface)
         # +3 per fingerprint suggestion (up to +9)
         # +2 if any_fail (needs investigation)
+        # +2 per non-web surface actually runnable here (binary/
+        #    source/mobile, capped at +4) — a binary-only scope with
+        #    rea-studio installed outranks a web-only scope with no
+        #    fingerprint hits
         # -4 if stale (>14d) with no fingerprint signal
         score = 0
         reasons: list[str] = []
@@ -4065,6 +4074,23 @@ def _handle_next(arg: str, console: Console) -> None:
             bonus = min(fp_suggestions * 3, 9)
             score += bonus
             reasons.append(f"+{fp_suggestions} campaign")
+
+        # Surface bonus: only count a surface if a runner for its
+        # first phase actually resolves on this host.
+        from argus.run_plan import _resolve_cli_runner
+        from argus.surfaces import Surface, phases_for
+        non_web_surfaces: list[str] = []
+        for s in fp.surfaces:
+            if s == Surface.WEB.value:
+                continue
+            sample = phases_for(Surface(s))[:3]
+            if any(_resolve_cli_runner(p, handle) for p in sample):
+                non_web_surfaces.append(s)
+        if non_web_surfaces:
+            surf_bonus = min(len(non_web_surfaces) * 2, 4)
+            score += surf_bonus
+            reasons.append("+".join(non_web_surfaces))
+
         if j["any_fail"]:
             score += 2
             reasons.append("has-fail")

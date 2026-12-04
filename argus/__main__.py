@@ -52,6 +52,7 @@ COMMANDS = {
     "oob": "out-of-band channel for blind SSRF/RCE/XSS: /oob start [--count N]  ·  /oob status  ·  /oob hits [sid]  ·  /oob stop <sid>  — wraps interactsh-client, hits stored at ~/.argus/oob/<sid>/",
     "fzf": "interactive picker (requires fzf): /fzf target | prompt | phase  — pipes the matching list through fzf and runs the deep view on the selection",
     "rce": "classify gf-rce URLs by sub-class: /rce classify <handle> [--probes]  ·  /rce probe <url>  — cgi-cmd-inj / server-eval / command-injection / deserialization / template-inject / ssrf-adjacent, probes substitute a live /oob payload",
+    "tools": "inventory of ~/tools grouped by phase: /tools  ·  /tools --phase <name>  ·  /tools --unmapped  — static mapping in argus/tool_audit.py; extend when ~/tools grows",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -121,7 +122,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
-      "capture", "import", "search", "smart", "phases", "oob", "rce"],
+      "capture", "import", "search", "smart", "phases", "oob", "rce", "tools"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -1667,6 +1668,85 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_tools(arg: str, console: Console) -> None:
+    """/tools                    — list ~/tools entries grouped by phase
+    /tools --phase <name>        — show just tools for one phase
+    /tools --unmapped            — tools on disk with no catalog entry
+
+    Static mapping — each tool ↔ phase lives in argus/tool_audit.py.
+    When ~/tools grows, add the new entry there so the catalog stays
+    visible.
+    """
+    import shlex
+    from argus import tool_audit, phases as phases_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+
+    only_phase = ""
+    unmapped_only = False
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--phase" and i + 1 < len(tokens):
+            only_phase = tokens[i + 1].strip().lower(); i += 2; continue
+        if t == "--unmapped":
+            unmapped_only = True; i += 1; continue
+        console.print(f"  [err]Unknown /tools flag: {t}[/]")
+        return
+
+    a = tool_audit.audit()
+    if a.missing:
+        console.print(f"  [err]No tools directory at {a.root}[/]")
+        return
+
+    if unmapped_only:
+        rows = a.unmapped
+        if not rows:
+            console.print("  [ok]Every tool in ~/tools has a catalog "
+                           "entry.[/]")
+            return
+        console.print(f"  [err]{len(rows)} tool(s) on disk with no catalog "
+                       "entry[/] [muted](add to argus/tool_audit.py "
+                       "_MAPPING):[/]")
+        for t in rows:
+            console.print(f"    [accent]{t.name}[/]")
+        return
+
+    buckets = a.by_phase
+    # Order: catalog phases in flow order, then meta buckets.
+    phase_order = list(phases_mod.names())
+    meta_order = ["mapped", "cve-match", "mobile", "payload", "wordlist",
+                   "meta", "unknown", "unmapped"]
+    # Use a stable merge — catalog phases first, meta buckets at the end.
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for name in phase_order + meta_order:
+        if name in buckets and name not in seen:
+            ordered.append(name); seen.add(name)
+    for p in buckets:  # catch anything neither list named
+        if p not in seen:
+            ordered.append(p); seen.add(p)
+
+    total = sum(len(v) for v in buckets.values())
+    console.print(f"  [muted]Scanned[/] [accent]{total}[/] "
+                   f"[muted]tools in {a.root}[/]")
+    for name in ordered:
+        if only_phase and name != only_phase:
+            continue
+        rows = buckets[name]
+        marker = "[err]unmapped[/]" if name == "unmapped" else f"[accent]{name}[/]"
+        console.print(f"  {marker} [muted]({len(rows)})[/]")
+        line = ", ".join(t.name for t in rows)
+        # Wrap long lines into 2 columns' worth of tokens.
+        console.print(f"    [muted]{line}[/]")
+    if only_phase and only_phase not in buckets:
+        console.print(f"  [err]No tools in phase {only_phase!r}[/]")
 
 
 def _handle_rce(arg: str, console: Console) -> None:
@@ -4142,6 +4222,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_fzf(arg, agent, console)
     elif cmd == "rce":
         _handle_rce(arg, console)
+    elif cmd == "tools":
+        _handle_tools(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

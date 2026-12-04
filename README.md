@@ -158,11 +158,14 @@ Grouped in `/help`. The highlights:
 
 **Phases — catalogued hunt steps**
 
-19 phases across 4 categories that `bbcli brain hunt --phase`, autopilot, and `/smart` all speak:
-- **recon** (4): `scope-diff` · `recon` · `js-mining` · `subdomain-enum` — no probing, just inventory
+23 phases across 4 categories that `bbcli brain hunt --phase`, autopilot, and `/smart` all speak:
+- **recon** (5): `scope-diff` · `recon` · `js-mining` · `subdomain-enum` · `secret-mining` — no probing, just inventory
 - **audit** (2): `code-audit` · `source-audit` — static analysis
-- **exploit** (9): `http-fuzz` · `xss` · `rce` · `ssrf` · `sqli` · `idor` (auth-needed, last-resort) · `auth-bypass` · `lfi` · `cve-match`
+- **exploit** (12): `http-fuzz` · `xss` · `rce` · `ssrf` · `sqli` · `idor` (auth-needed, last-resort) · `auth-bypass` · `lfi` · `cve-match` · `subdomain-takeover` · `cors-misconfig` · `cloud-bucket`
 - **finalize** (4): `chain-build` · `retest` · `dedupe-check` · `report-draft`
+
+**Tool inventory**
+- `/tools` — lists every entry in `~/tools/` grouped by phase. Zero unmapped on the maintainer's machine (89/89 mapped). Static mapping in `argus/tool_audit.py`; extend when `~/tools` grows.
 
 - `/phases` — full categorized listing
 - `/phases <name>` — deep view (summary, vuln classes, related commands, auth signal)

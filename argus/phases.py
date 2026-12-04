@@ -66,9 +66,18 @@ PHASES: tuple[Phase, ...] = (
     Phase(
         name="subdomain-enum",
         category="recon",
-        summary="Chaos / subfinder / assetfinder / dnsx — resolve, then "
-                "feed into recon.",
+        summary="Chaos / subfinder / assetfinder / dnsx / Sublist3r / "
+                "massdns — resolve, then feed into recon.",
         produces_findings=False,
+    ),
+    Phase(
+        name="secret-mining",
+        category="recon",
+        summary="Dedicated secret hunters — secretfinder, "
+                "Y-Leak-Scanner, Gemini-API-Key-Exposure-Scanner. "
+                "Complements js-mining; works on JS bundles AND other "
+                "sources (CI configs, archives).",
+        produces_findings=True,
     ),
 
     # ------------------------------ audit ------------------------------
@@ -159,6 +168,33 @@ PHASES: tuple[Phase, ...] = (
                 "trusting severity.",
         produces_findings=True,
         related_commands=("/intel",),
+    ),
+    Phase(
+        name="subdomain-takeover",
+        category="exploit",
+        summary="Dangling CNAME → external-service takeover. SubOver, "
+                "karma_v2, nuclei takeover templates. Often missed, "
+                "high-signal when found.",
+        produces_findings=True,
+        vuln_classes=("subdomain-takeover",),
+    ),
+    Phase(
+        name="cors-misconfig",
+        category="exploit",
+        summary="CORS misconfiguration with credentials — Corsy + custom "
+                "probes. User rule: only submit when proven chainable to "
+                "a sensitive endpoint; standalone null-origin is info.",
+        produces_findings=True,
+        vuln_classes=("cors",),
+    ),
+    Phase(
+        name="cloud-bucket",
+        category="exploit",
+        summary="S3 / GCS / Azure bucket enumeration + misconfig — "
+                "S3BucketMisconf, lazys3, teh_s3_bucketeers, redamon. "
+                "List/ReadACL bugs are the fast wins.",
+        produces_findings=True,
+        vuln_classes=("cloud-bucket-exposure",),
     ),
 
     # ---------------------------- finalize -----------------------------

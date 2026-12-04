@@ -60,10 +60,10 @@ _MAPPING: dict[str, str] = {
     "CMSeeK": "recon",
     "EyeWitness": "recon",
     "ssl-checker": "recon",
-    # ---- JS mining ----
+    # ---- JS mining (passive, recon) vs js-attack (active exploit) ----
     "JSFinder": "js-mining",
     "JSFScan.sh": "js-mining",
-    "JSNinja": "js-mining",
+    "JSNinja": "js-attack",       # SOURCE→SINK tracing beyond pure mining
     "JSParser": "js-mining",
     "LinkFinder": "js-mining",
     "WayBackupFinder": "js-mining",
@@ -122,8 +122,8 @@ _MAPPING: dict[str, str] = {
     "custom": "wordlist",
     "SecLists": "wordlist",
     # ---- other categories ----
-    "apk2url": "mobile",
-    "malicious-pdf": "payload",
+    "apk2url": "mobile-app",       # catalogued under the mobile-app phase
+    "malicious-pdf": "payload-gen",
     # ---- unknown-purpose (document if used) ----
     "basilisk": "unknown",
     "INtrack": "unknown",

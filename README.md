@@ -8,7 +8,7 @@ A local pentest + research REPL. One terminal, one agent, your toolchain. Journa
 ╱____╲  github.com/kdairatchi/local
 ```
 
-Forked from Argus. The fork turns the chassis into a hunter's daily driver: five role profiles, 23 catalogued hunt phases, two tool inventories wired to a single surface, OOB (interactsh) + RCE classifier + chain planner as first-class commands, and the full loop from scope → recon → capture → retest → report in one REPL.
+Forked from Argus. The fork turns the chassis into a hunter's daily driver: five role profiles, 27 catalogued hunt phases, two tool inventories wired to a single surface, OOB (interactsh) + RCE classifier + chain planner as first-class commands, a deterministic scope gate, and the full loop from scope → recon → capture → retest → report in one REPL.
 
 Everything runs locally.
 
@@ -106,7 +106,7 @@ The percentage only measures whether a profile's **text** cites each expected to
 
 ---
 
-## 23 hunt phases, 4 categories
+## 27 hunt phases, 4 categories
 
 ```
 > /phases
@@ -142,7 +142,7 @@ The percentage only measures whether a profile's **text** cites each expected to
     dedupe-check          ·     ·     Cross-reference leads against the reports DB
     report-draft          ·     ·     Impact-first; no "could potentially"
 
-  23 phases across 4 categories. Deep view: /phases <name> · Tool counts: /phases --with-tools
+  27 phases across 4 categories. Deep view: /phases <name> · Tool counts: /phases --with-tools
 ```
 
 Deep view surfaces the mapped tools alongside the phase:
@@ -276,7 +276,9 @@ Grouped under `/help`. One line per command.
 | Command | What it does |
 |---|---|
 | `/target add <h> --program <p> --platform <h1/bc>` | Scaffold `~/claude-bug-bounty/targets/<h>/` |
-| `/csv <path>` | Import scope CSV; auto-detect handle, merge into SCOPE.md preserving manual sections, write `scope/scope.json` |
+| `/target lock <h>` | Parse existing SCOPE.md (bbcli heading or csv-import markers) and freeze into `scope/scope.json` so `/scope check` works |
+| `/target dashboard <h>` | Side-view of everything collected: scope, recon, evidence, snapshots, journal rows, OOB status, jump-points |
+| `/csv <path>` | Import scope CSV; auto-detect handle, merge into SCOPE.md preserving manual sections, write `scope/scope.json`. **Unknown eligibility = unknown bucket** (not auto-in-scope) |
 | `/scope snapshot <h>` | Lock a baseline for diff later |
 | `/scope diff <h>` | Live scope vs. last snapshot |
 | `/scope check <h> <host>…` | Deterministic scope gate — each host gets a verdict: `in_scope` / `out_of_scope` / `unknown` / `no_scope_recorded`. Reads `scope/scope.json` first, falls back to `SCOPE.md` (both csv-import markers AND bbcli heading format). No match = **unknown**, not in-scope. |

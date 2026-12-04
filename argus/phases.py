@@ -196,6 +196,53 @@ PHASES: tuple[Phase, ...] = (
         produces_findings=True,
         vuln_classes=("cloud-bucket-exposure",),
     ),
+    Phase(
+        name="mobile-app",
+        category="exploit",
+        summary="Mobile client audit — apk2url for Android extraction, "
+                "jadx-headless for decompile, Frida/objection for "
+                "runtime. Target hardcoded secrets, insecure WebView, "
+                "SSL pinning bypass, deep-link handlers, exported "
+                "activities. Pairs with /js-attack when the app "
+                "embeds a webview.",
+        produces_findings=True,
+        vuln_classes=("mobile-webview", "mobile-ipc",
+                       "insecure-storage", "ssl-pinning"),
+    ),
+    Phase(
+        name="js-attack",
+        category="exploit",
+        summary="JS bundle SOURCE→SINK tracing — /js-attack skill + "
+                "JSFinder/LinkFinder/JSNinja/Lazyxss. Hunts "
+                "prototype pollution, postMessage abuse, DOM XSS, "
+                "hidden routes, hardcoded tokens in bundles.",
+        produces_findings=True,
+        vuln_classes=("dom-xss", "prototype-pollution",
+                       "postmessage-abuse", "client-side-logic"),
+    ),
+    Phase(
+        name="doc-attack",
+        category="exploit",
+        summary="API spec discovery pipeline — /doc-attack skill. "
+                "Finds Swagger/OpenAPI/GraphQL/Postman endpoints, "
+                "OSS version matches, internal specs leaked to "
+                "public. Produces the endpoint inventory for "
+                "subsequent IDOR/BOLA/auth-bypass work.",
+        produces_findings=True,
+        vuln_classes=("api-doc-leak", "graphql-introspection",
+                       "mass-assignment"),
+    ),
+    Phase(
+        name="payload-gen",
+        category="exploit",
+        summary="Standalone payload generators — malicious-pdf, "
+                "XSS-LOADER, ysoserial (deserialization gadgets), "
+                "SQLi payload loaders. Use when the vuln class is "
+                "proven and the remaining work is a working PoC.",
+        produces_findings=False,
+        vuln_classes=("deserialization", "stored-xss",
+                       "file-upload-rce"),
+    ),
 
     # ---------------------------- finalize -----------------------------
     Phase(

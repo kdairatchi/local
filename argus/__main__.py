@@ -73,7 +73,7 @@ COMMANDS = {
     "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
     "lab": "list, inspect, launch, or stop local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  ·  /lab stop <name>  (safe-entry allowlist)",
     "import": "drop a HAR from Caido/Burp/DevTools into an evidence bucket: /import <har-path> [--handle H] [--title \"…\"] [--sev H|M|L] [--vc <class>]",
-    "target": "scaffold / list / show bbcli targets: /target add <handle> [--program <name>] [--platform <plat>]  ·  /target list  ·  /target show <handle>",
+    "target": "scaffold / list / show / lock / dashboard bbcli targets: /target add <handle> [--program <name>] [--platform <plat>]  ·  /target list  ·  /target show <handle>  ·  /target lock <handle>  (freeze SCOPE.md into scope.json so /scope check works)  ·  /target dashboard <handle>  (side-view: scope, recon, evidence, snapshots, journal, jump-points)",
     "plan": "plan mode — tool calls return stub results so the model drafts without executing: /plan [on|off]",
     "cost": "transparency meter: tokens, turns, tool calls, elapsed for this session",
     "review": "adversarial self-review of the last assistant turn: /review [additional-focus]",
@@ -1061,9 +1061,194 @@ def _handle_target(arg: str, console: Console) -> None:
                                    (0, 0, 0, 2)))
         return
 
+    if tokens[0] == "lock":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /target lock <handle>[/]")
+            return
+        handle = tokens[1].strip().lower()
+        _target_lock(handle, console)
+        return
+
+    if tokens[0] == "dashboard":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /target dashboard <handle>[/]")
+            return
+        handle = tokens[1].strip().lower()
+        _target_dashboard(handle, console)
+        return
+
     console.print(f"  [err]Unknown /target subcommand: {tokens[0]}[/]")
     console.print("  [muted]Try: /target add <handle>  ·  /target list  "
-                  "·  /target show <handle>[/]")
+                  "·  /target show <handle>  ·  /target lock <handle>  "
+                  "·  /target dashboard <handle>[/]")
+
+
+# ---------------------------------------------------------------------------
+# /target lock — extract in/out-of-scope patterns from an existing
+# SCOPE.md (bbcli-sync style or csv-import markers) and write
+# scope/scope.json. This is what the honest-audit review asked for:
+# a one-step "freeze current scope" that makes /scope check work
+# reliably on targets scaffolded by bbcli.
+# ---------------------------------------------------------------------------
+
+def _target_lock(handle: str, console: Console) -> None:
+    import json as _json
+    from argus import scope_gate, targets as targets_mod
+
+    tdir = targets_mod.TARGETS_ROOT / handle
+    if not tdir.is_dir():
+        console.print(f"  [err]No target at {tdir}[/] "
+                       f"[muted](run [accent]/target add {handle}[/] [muted]first)[/]")
+        return
+
+    # scope_gate's internal loaders know every supported SCOPE.md shape.
+    in_list, out_list, src = scope_gate._load_scope_md(handle)
+    if not in_list and not out_list:
+        # Try scope.json too — maybe already locked, just surface it.
+        in_j, out_j, src_j = scope_gate._load_scope_json(handle)
+        if in_j or out_j:
+            console.print(f"  [ok]Already locked[/] "
+                           f"[muted]→ {src_j} "
+                           f"({len(in_j)} in · {len(out_j)} out)[/]")
+            return
+        console.print(f"  [err]Can't lock: no parsable scope in[/] "
+                       f"[muted]{tdir}/SCOPE.md or {tdir}/scope/scope.json. "
+                       "Either edit SCOPE.md (use `## In-scope` / "
+                       "`## Out-of-scope` headings with `- `pattern`` "
+                       "lines) or run [accent]/csv <path>[/] "
+                       "[muted]with a scope CSV.[/]")
+        return
+
+    scope_dir = tdir / "scope"
+    scope_dir.mkdir(parents=True, exist_ok=True)
+    out_path = scope_dir / "scope.json"
+    payload = {
+        "handle": handle,
+        "source": str(src) if src else "",
+        "in_scope": [{"identifier": p} for p in in_list],
+        "out_of_scope": [{"identifier": p} for p in out_list],
+    }
+    out_path.write_text(_json.dumps(payload, indent=2))
+    console.print(f"  [ok]Locked[/] [accent]{handle}[/] "
+                   f"[muted]→ {out_path}[/]")
+    console.print(f"  [muted]in-scope: {len(in_list)} · "
+                   f"out-of-scope: {len(out_list)} · "
+                   f"source: {src.name if src else '?'}[/]")
+    console.print(f"  [muted]Next: [accent]/scope check {handle} "
+                   "<host>[/] [muted]to verify any host against the "
+                   "locked gate.[/]")
+
+
+# ---------------------------------------------------------------------------
+# /target dashboard — side-view of everything collected for one handle.
+# Scope, recon, findings, evidence, OOB, snapshots, recent journal rows.
+# Clickable navigation via /fzf isn't literally clickable in a TTY but
+# this view surfaces every path and command so the operator can jump in
+# one hop.
+# ---------------------------------------------------------------------------
+
+def _target_dashboard(handle: str, console: Console) -> None:
+    from argus import targets as targets_mod, scope_gate, evidence as _ev
+    from argus.recon_summary import summarize as _recon_summarize
+
+    tdir = targets_mod.TARGETS_ROOT / handle
+    if not tdir.is_dir():
+        console.print(f"  [err]No target at {tdir}[/]")
+        return
+
+    console.print(f"  [accent]── {handle} ──[/] [muted]{tdir}[/]")
+
+    # Scope
+    in_j, out_j, src_j = scope_gate._load_scope_json(handle)
+    if src_j:
+        console.print(f"    [ok]scope.json[/] [muted]{src_j.name} · "
+                       f"{len(in_j)} in · {len(out_j)} out[/]")
+    else:
+        in_m, out_m, src_m = scope_gate._load_scope_md(handle)
+        if src_m:
+            console.print(f"    [muted]SCOPE.md[/] [muted]{src_m.name} · "
+                           f"{len(in_m)} in · {len(out_m)} out · "
+                           "run [accent]/target lock[/] [muted]to freeze[/]")
+        else:
+            console.print(f"    [err]no scope[/] [muted]run /csv or edit SCOPE.md[/]")
+
+    # Recon
+    try:
+        rs = _recon_summarize(handle)
+        if rs and rs.files:
+            total = sum(f.hits for f in rs.files) if hasattr(rs, 'files') else 0
+            top3 = ", ".join(f.name for f in getattr(rs, 'priority_files', [])[:3])
+            console.print(f"    [accent]recon[/] [muted]{len(rs.files)} files"
+                           + (f" · priority: {top3}" if top3 else "") + "[/]")
+        else:
+            console.print(f"    [muted]recon[/] [muted]empty — run bbcli recon or populate {tdir}/recon/[/]")
+    except Exception as e:
+        console.print(f"    [muted]recon[/] [muted]{type(e).__name__}: {str(e)[:60]}[/]")
+
+    # Evidence
+    try:
+        root = _ev.EVIDENCE_ROOT / handle
+        if root.is_dir():
+            buckets = [p for p in root.iterdir() if p.is_dir()]
+            console.print(f"    [accent]evidence[/] [muted]{len(buckets)} bucket(s)[/]")
+            for b in buckets[:5]:
+                console.print(f"      [muted]{b.name}[/]")
+            if len(buckets) > 5:
+                console.print(f"      [muted]… + {len(buckets) - 5} more[/]")
+        else:
+            console.print(f"    [muted]evidence[/] [muted]none — run /capture[/]")
+    except Exception:
+        pass
+
+    # Snapshots
+    snap_root = Path.home() / ".argus" / "scope-snapshots" / handle
+    if snap_root.is_dir():
+        snaps = sorted(snap_root.glob("*.json"))
+        console.print(f"    [muted]scope snapshots[/] [muted]{len(snaps)} total[/]")
+
+    # Findings dir
+    fdir = tdir / "findings"
+    if fdir.is_dir():
+        md_count = sum(1 for p in fdir.iterdir()
+                        if p.is_file() and p.suffix in (".md", ".txt"))
+        console.print(f"    [muted]findings/[/] [muted]{md_count} file(s)[/]")
+
+    # Recent journal rows
+    try:
+        from argus.v2_journal import load as _j_load
+        rows = [r for r in _j_load() if r.get("target", "").lower() == handle]
+        rows.sort(key=lambda r: r.get("ts", ""), reverse=True)
+        if rows:
+            console.print(f"    [accent]journal[/] [muted]{len(rows)} row(s) — last 3:[/]")
+            for r in rows[:3]:
+                vc = r.get("vuln_class") or r.get("technique") or r.get("action") or "?"
+                ts = (r.get("ts") or "")[:19]
+                console.print(f"      [muted]{ts} · {vc}[/]")
+    except Exception:
+        pass
+
+    # Live OOB sessions touching this handle? We can't tell from the
+    # oob module directly (sessions aren't handle-tagged), so just
+    # surface the total alive count as a nudge.
+    try:
+        from argus import oob as _oob
+        alive = [s for s in _oob.status() if s.alive]
+        if alive:
+            console.print(f"    [muted]OOB[/] [muted]{len(alive)} session(s) alive — "
+                           f"available for blind primitives[/]")
+    except Exception:
+        pass
+
+    # Jump-points — the "clickable" dashboard the operator asked for.
+    # fzf-friendly: each row names a concrete command to run next.
+    console.print()
+    console.print(f"  [muted]Jump points:[/]")
+    console.print(f"    [accent]/scope check {handle} <host>[/]")
+    console.print(f"    [accent]/recon {handle}[/] [muted]· /recon pivot {handle}[/]")
+    console.print(f"    [accent]/rce classify {handle}[/]")
+    console.print(f"    [accent]/chain plan {handle} --from <class>[/]")
+    console.print(f"    [accent]/capture {handle} --title \"…\" --sev H --vc <class>[/]")
+    console.print(f"    [accent]/auto report {handle}[/]")
 
 
 def _handle_import(agent: Agent, arg: str, console: Console) -> None:
@@ -4012,8 +4197,19 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
     t.add_column("", style="accent", width=22)
     t.add_column("", style="muted")
 
+    # Track counts directly — Rich's Table.rows yields Row objects
+    # that aren't subscriptable, so reflecting on them after-the-fact
+    # breaks (the crash this replaces).
+    counts = {"ok": 0, "warn": 0, "fail": 0}
+
     def row(status: str, name: str, detail: str) -> None:
         t.add_row(status, name, detail)
+        if status == OK:
+            counts["ok"] += 1
+        elif status == FAIL:
+            counts["fail"] += 1
+        else:
+            counts["warn"] += 1
 
     # --- Backend ---
     reachable = False
@@ -4246,19 +4442,20 @@ def _handle_doctor(agent: Agent, console: Console) -> None:
 
     # --- Skill registry reachability ---
     try:
-        skill_count = len(agent.skills.skills)
-        row(OK, "skills", f"{skill_count} loaded from {len(agent.cfg.skills_dirs)} dir(s)")
+        skill_count = len(agent.skills.all())
+        row(OK, "skills", f"{skill_count} loaded from "
+                           f"{len(agent.cfg.skills_dirs)} dir(s)")
     except Exception as e:
         row(FAIL, "skills", f"{type(e).__name__}: {str(e)[:60]}")
 
     console.print(Padding(t, (0, 0, 0, 2)))
-    # Quick count of bad rows for a one-line final line.
-    # (Rich doesn't let us read back colored strings cleanly, so we tracked
-    # counts separately — reuse the three dot constants.)
-    fails = sum(1 for r in t.rows if r[0].style and "err" in str(r[0].style))
-    # Fallback: count via raw iteration.
-    console.print(Padding("[muted]— run /health for the condensed view, "
-                           "or edit ~/.argus/hooks.toml to wire a pre-hunt scope check.[/]",
+    # One-line roll-up using the counts we tracked as rows were added.
+    summary = (f"[ok]{counts['ok']} ok[/] · "
+                f"[muted]{counts['warn']} warn[/] · "
+                f"[err]{counts['fail']} fail[/]")
+    hint = ("/health for the condensed view · "
+             "~/.argus/hooks.toml for a pre-hunt scope check")
+    console.print(Padding(f"{summary}  [muted]— {hint}[/]",
                            (0, 0, 0, 2)))
 
 

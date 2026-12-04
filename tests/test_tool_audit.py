@@ -71,8 +71,9 @@ def test_every_mapped_phase_is_in_catalog_or_meta_bucket() -> None:
     """Every phase referenced by _MAPPING must either be in the phases
     catalog or be one of the documented meta buckets. A typo in
     _MAPPING would otherwise silently route a tool into nowhere."""
-    meta_buckets = {"meta", "wordlist", "mapped", "mobile", "payload",
-                     "unknown"}
+    # mobile and payload are now first-class exploit phases
+    # (mobile-app, payload-gen) — they no longer need meta buckets.
+    meta_buckets = {"meta", "wordlist", "mapped", "unknown"}
     catalog = set(phases.names())
     for name, phase in tool_audit._MAPPING.items():
         assert phase in catalog or phase in meta_buckets, (

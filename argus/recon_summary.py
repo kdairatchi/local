@@ -1,0 +1,149 @@
+"""Recon folder summarizer for a target.
+
+Reads `~/claude-bug-bounty/targets/<handle>/recon/` and classifies each
+file by its name + size so the operator can see at a glance what's
+worth triaging first. Calling pattern:
+
+    from argus.recon_summary import summarize
+    summary = summarize("essity")
+
+Returns a `ReconSummary` dataclass with per-file counts and a short list
+of priority queues (gf-rce hits, non-empty cdc-hits, httpx 200s, etc.).
+Pure read-only — never touches the files.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from pathlib import Path
+
+
+TARGETS_ROOT = Path.home() / "claude-bug-bounty" / "targets"
+
+
+# Known filename patterns → (category, priority). Priority 0 is "look
+# first", 1 is "secondary", 2 is "raw/large ingest — no action yet".
+_PATTERNS: list[tuple[str, str, int]] = [
+    # Classifier output — these are the fast wins.
+    ("gf-rce.txt",        "classifier:rce",   0),
+    ("gf-xss.txt",        "classifier:xss",   0),
+    ("gf-ssrf.txt",       "classifier:ssrf",  0),
+    ("gf-sqli.txt",       "classifier:sqli",  0),
+    ("gf-lfi.txt",        "classifier:lfi",   0),
+    ("gf-idor.txt",       "classifier:idor",  0),
+    ("gf-redirect.txt",   "classifier:redir", 1),
+    ("gf-",               "classifier:other", 1),
+
+    # Parameters + JS + endpoints — the next layer.
+    ("params.txt",        "params",           1),
+    ("cgi-params.txt",    "params:cgi",       1),
+    ("cgi-reflections.txt", "reflections",    0),
+    ("js.txt",            "js-urls",          1),
+    ("js_urls.txt",        "js-urls",         1),
+    ("cdc-hits.txt",      "cdc-hits",         0),
+    ("sap_commerce",       "cms-signal",      0),
+
+    # Scans / signals.
+    ("httpx.jsonl",       "httpx:jsonl",      1),
+    ("httpx.json",        "httpx:json",       2),
+    ("subdomains.txt",    "subdomains",       1),
+    ("hosts.txt",         "hosts",            1),
+    ("roots.txt",         "roots",            2),
+    ("nuclei",             "nuclei",          0),
+
+    # Raw crawl output.
+    ("all.txt",           "urls:all",         2),
+    ("clean.txt",         "urls:clean",       2),
+    ("urls.txt",          "urls:raw",         2),
+    ("wayback",            "urls:wayback",    2),
+    ("gau",                "urls:gau",        2),
+    ("katana",             "urls:katana",     2),
+
+    # Summaries + reports.
+    ("summary.txt",       "summary",          2),
+    ("report.",            "report",          2),
+]
+
+
+@dataclass
+class ReconFile:
+    name: str
+    path: Path
+    size: int
+    lines: int
+    category: str
+    priority: int
+
+
+@dataclass
+class ReconSummary:
+    handle: str
+    recon_dir: Path
+    files: list[ReconFile] = field(default_factory=list)
+    missing: bool = False
+
+    @property
+    def total_bytes(self) -> int:
+        return sum(f.size for f in self.files)
+
+    @property
+    def priority_files(self) -> list[ReconFile]:
+        """Non-empty priority-0 files, sorted by lines desc. These are
+        the ones the operator should actually read."""
+        hot = [f for f in self.files if f.priority == 0 and f.lines > 0]
+        hot.sort(key=lambda f: f.lines, reverse=True)
+        return hot
+
+
+def _classify(name: str) -> tuple[str, int]:
+    """Return (category, priority) for a filename."""
+    lower = name.lower()
+    for pattern, category, priority in _PATTERNS:
+        if lower == pattern or (pattern.endswith("-") and lower.startswith(pattern)):
+            return category, priority
+        if pattern in lower and not pattern.endswith(".txt"):
+            return category, priority
+    return "other", 2
+
+
+def _count_lines(path: Path) -> int:
+    """Count newlines in a file. Bounded — 10 MiB max, enough for every
+    recon artifact except the full crawl dump."""
+    try:
+        size = path.stat().st_size
+        if size == 0:
+            return 0
+        if size > 10 * 1024 * 1024:
+            # For very large files, estimate: read first 1MB and extrapolate.
+            with path.open("rb") as f:
+                head = f.read(1024 * 1024)
+            lines_in_mb = head.count(b"\n") or 1
+            return int(lines_in_mb * (size / len(head)))
+        with path.open("rb") as f:
+            return f.read().count(b"\n")
+    except OSError:
+        return 0
+
+
+def summarize(handle: str) -> ReconSummary:
+    """Scan a target's recon folder and return the summary."""
+    handle = handle.strip().lower()
+    recon_dir = TARGETS_ROOT / handle / "recon"
+    if not recon_dir.exists() or not recon_dir.is_dir():
+        return ReconSummary(handle=handle, recon_dir=recon_dir, missing=True)
+
+    files: list[ReconFile] = []
+    for p in sorted(recon_dir.iterdir()):
+        if not p.is_file():
+            continue
+        try:
+            size = p.stat().st_size
+        except OSError:
+            continue
+        category, priority = _classify(p.name)
+        # Skip line counting for binary-looking files (.json, .har) over 1 MiB.
+        lines = 0 if (size > 1_000_000 and p.suffix in (".json", ".har",
+                                                         ".bin")) else _count_lines(p)
+        files.append(ReconFile(name=p.name, path=p, size=size, lines=lines,
+                                category=category, priority=priority))
+    return ReconSummary(handle=handle, recon_dir=recon_dir, files=files)

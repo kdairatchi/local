@@ -48,6 +48,7 @@ COMMANDS = {
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
+    "recon": "summarize a target's recon/ folder: /recon <handle>  — classifier hits sort to the top, with per-file line + size",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
     "workflow": "run a workflow file: /workflow <path> [--continue-on-error]  — one step per line (bbcli/rscan/retro/report)",
     "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
@@ -114,7 +115,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["export", "share", "evidence"],
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · hunt cycle",
-     ["intel", "scope", "csv", "dedup", "chain", "replay", "retest", "cvss",
+     ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
@@ -1660,6 +1661,72 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_recon(arg: str, console: Console) -> None:
+    """/recon <handle>  — summarize a target's recon/ folder.
+
+    Reads ~/claude-bug-bounty/targets/<handle>/recon/, classifies each
+    file by name + size, and prints a table sorted so the priority-0
+    classifier hits (gf-rce, gf-xss, reflections, cdc-hits) surface
+    at the top. Pure read-only — never mutates a file.
+    """
+    import shlex
+    from argus import recon_summary
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /recon <handle>[/]")
+        return
+    handle = tokens[0].strip().lower()
+
+    s = recon_summary.summarize(handle)
+    if s.missing:
+        console.print(f"  [err]No recon folder: {s.recon_dir}[/]")
+        console.print(f"  [muted]Run [accent]/target add {handle}[/] "
+                       "[muted]first, then drop recon output into recon/.[/]")
+        return
+    if not s.files:
+        console.print(f"  [muted]Recon folder is empty: {s.recon_dir}[/]")
+        return
+
+    def _human(n: float) -> str:
+        for unit in ("B", "K", "M", "G"):
+            if n < 1024:
+                return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+            n /= 1024
+        return f"{n:.1f}T"
+
+    t = Table(box=None, padding=(0, 1), expand=False)
+    t.add_column("pri", style="muted", justify="right", width=3)
+    t.add_column("file", style="accent", max_width=28, overflow="ellipsis")
+    t.add_column("category", style="muted", max_width=18, overflow="ellipsis")
+    t.add_column("lines", style="muted", justify="right", width=8)
+    t.add_column("size", style="muted", justify="right", width=7)
+    rows_sorted = sorted(s.files,
+                          key=lambda f: (f.priority, -f.lines, f.name))
+    for f in rows_sorted:
+        marker = {0: "[err]!!![/]", 1: "[accent]·[/]",
+                  2: "[muted]·[/]"}.get(f.priority, " ")
+        lines = f"{f.lines:,}" if f.lines else "·"
+        t.add_row(marker, f.name, f.category, lines, _human(f.size))
+    console.print(Padding(t, (0, 0, 0, 2)))
+
+    hot = s.priority_files
+    if hot:
+        console.print(f"  [ok]Triage first[/] [muted]({len(hot)} files, "
+                       f"total {sum(f.lines for f in hot):,} hits):[/]")
+        for f in hot[:5]:
+            console.print(f"    [accent]{f.path}[/] "
+                          f"[muted]— {f.lines:,} lines[/]")
+        if len(hot) > 5:
+            console.print(f"    [muted]…and {len(hot) - 5} more[/]")
+    console.print(f"  [muted]Total: {len(s.files)} files · "
+                   f"{_human(s.total_bytes)} · {s.recon_dir}[/]")
 
 
 def _handle_csv(arg: str, console: Console) -> None:
@@ -3249,6 +3316,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_scope(arg, console)
     elif cmd == "csv":
         _handle_csv(arg, console)
+    elif cmd == "recon":
+        _handle_recon(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd in ("dedup", "chain", "replay", "retest"):

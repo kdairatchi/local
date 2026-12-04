@@ -48,6 +48,7 @@ COMMANDS = {
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "prompts": "named prompt templates: /prompts  ·  /prompts show|save|use|delete <name>  ·  /prompts install  — saved attack-methodology prompts with {{var}} templating",
+    "phases": "hunt phase catalog: /phases  ·  /phases <name>  ·  /phases --category <cat>  — recon / audit / exploit / finalize with impact-floor + auth signaling",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -117,7 +118,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
-      "capture", "import", "search", "smart"],
+      "capture", "import", "search", "smart", "phases"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -1663,6 +1664,91 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_phases(arg: str, console: Console) -> None:
+    """/phases                    — list every hunt phase by category
+    /phases <name>                — describe one phase + related commands
+    /phases --category <cat>      — list a single category
+
+    Phases are the catalogued steps `bbcli brain hunt --phase`, autopilot,
+    and /smart all speak. Categories follow the natural hunt flow:
+    recon → audit → exploit → finalize.
+    """
+    import shlex
+    from argus import phases as phases_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+
+    # Flag parse
+    only_category = ""
+    name_query = ""
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--category" and i + 1 < len(tokens):
+            only_category = tokens[i + 1].strip().lower()
+            i += 2; continue
+        if t.startswith("--"):
+            console.print(f"  [err]Unknown /phases flag: {t}[/]")
+            return
+        if not name_query:
+            name_query = t
+            i += 1; continue
+        console.print(f"  [err]/phases takes at most one name arg[/]")
+        return
+
+    # Single-phase deep view.
+    if name_query:
+        p = phases_mod.get(name_query)
+        if not p:
+            console.print(f"  [err]No phase named {name_query!r}[/]")
+            console.print(f"  [muted]Known: "
+                           f"{', '.join(phases_mod.names())}[/]")
+            return
+        prod = "[ok]yes[/]" if p.produces_findings else "[muted]no[/]"
+        auth = "[err]yes[/]" if p.needs_auth else "[muted]no[/]"
+        console.print(f"  [accent]{p.name}[/] "
+                       f"[muted]— category: {p.category}[/]")
+        console.print(f"  [muted]{p.summary}[/]")
+        console.print(f"  [muted]produces findings:[/] {prod} · "
+                       f"[muted]needs auth:[/] {auth}")
+        if p.vuln_classes:
+            console.print(f"  [muted]vuln classes:[/] "
+                           f"[accent]{', '.join(p.vuln_classes)}[/]")
+        if p.related_commands:
+            console.print(f"  [muted]related:[/] "
+                           f"[accent]{', '.join(p.related_commands)}[/]")
+        return
+
+    # List by category.
+    buckets = phases_mod.by_category()
+    for cat in phases_mod.CATEGORY_ORDER:
+        if only_category and cat != only_category:
+            continue
+        rows = buckets.get(cat) or []
+        if not rows:
+            continue
+        desc = phases_mod.CATEGORY_DESCRIPTIONS.get(cat, "")
+        console.print(f"  [accent]{cat}[/] [muted]— {desc}[/]")
+        t = Table(box=None, padding=(0, 1), expand=False)
+        t.add_column("phase", style="accent", max_width=16, overflow="ellipsis")
+        t.add_column("produces", style="muted", width=8)
+        t.add_column("auth", style="muted", width=5)
+        t.add_column("summary", style="muted", max_width=72, overflow="ellipsis")
+        for p in rows:
+            prod = "[ok]✓[/]" if p.produces_findings else "·"
+            auth = "[err]auth[/]" if p.needs_auth else "·"
+            t.add_row(p.name, prod, auth, p.summary)
+        console.print(Padding(t, (0, 0, 0, 2)))
+    if not only_category:
+        console.print(f"  [muted]{len(phases_mod.PHASES)} phases across "
+                       f"{len(phases_mod.CATEGORY_ORDER)} categories. "
+                       f"Deep view: [accent]/phases <name>[/][/]")
 
 
 def _handle_prompts(arg: str, agent: "Agent", console: Console) -> None:
@@ -3607,6 +3693,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_recon(arg, console)
     elif cmd == "prompts":
         _handle_prompts(arg, agent, console)
+    elif cmd == "phases":
+        _handle_phases(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd in ("dedup", "chain", "replay", "retest"):

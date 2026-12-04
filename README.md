@@ -151,6 +151,18 @@ Grouped in `/help`. The highlights:
 - `/review` — adversarial self-review of the last assistant turn
 - `/doctor` — health sheet with starter-pack presence
 
+**Phases — catalogued hunt steps**
+
+19 phases across 4 categories that `bbcli brain hunt --phase`, autopilot, and `/smart` all speak:
+- **recon** (4): `scope-diff` · `recon` · `js-mining` · `subdomain-enum` — no probing, just inventory
+- **audit** (2): `code-audit` · `source-audit` — static analysis
+- **exploit** (9): `http-fuzz` · `xss` · `rce` · `ssrf` · `sqli` · `idor` (auth-needed, last-resort) · `auth-bypass` · `lfi` · `cve-match`
+- **finalize** (4): `chain-build` · `retest` · `dedupe-check` · `report-draft`
+
+- `/phases` — full categorized listing
+- `/phases <name>` — deep view (summary, vuln classes, related commands, auth signal)
+- `/phases --category exploit` — one category only
+
 **Prompts — named attack-methodology templates**
 - `/prompts` — list what's saved; stored at `~/.argus/prompts/<name>.md`
 - `/prompts save <name> --last` — save the last user message

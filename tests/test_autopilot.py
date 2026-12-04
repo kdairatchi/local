@@ -774,6 +774,106 @@ def test_cvss_and_searxng_tools_registered():
 
 
 # ---------------------------------------------------------------------------
+# exo backend wiring
+# ---------------------------------------------------------------------------
+
+def test_exo_backend_in_backends_tuple():
+    from argus.config import BACKENDS, DEFAULT_URLS
+    assert "exo" in BACKENDS
+    assert "exo" in DEFAULT_URLS
+    assert DEFAULT_URLS["exo"].endswith(":52415")
+
+
+def test_exo_backend_auto_swaps_url(tmp_path, monkeypatch):
+    """When the user is on exo backend but left server_url at the llama
+    default, load_config swaps to the exo URL."""
+    import os
+    from argus.config import load_config, DEFAULT_URLS
+    config_file = tmp_path / "config.toml"
+    config_file.write_text(f'backend = "exo"\nserver_url = "{DEFAULT_URLS["llama"]}"\n')
+    monkeypatch.delenv("ARGUS_SERVER_URL", raising=False)
+    cfg = load_config(config_file)
+    assert cfg.server_url == DEFAULT_URLS["exo"]
+
+
+def test_exo_backend_respects_explicit_url(tmp_path, monkeypatch):
+    from argus.config import load_config
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('backend = "exo"\nserver_url = "http://remote-exo:12345"\n')
+    monkeypatch.delenv("ARGUS_SERVER_URL", raising=False)
+    cfg = load_config(config_file)
+    assert cfg.server_url == "http://remote-exo:12345"
+
+
+# ---------------------------------------------------------------------------
+# lab discovery
+# ---------------------------------------------------------------------------
+
+def test_lab_discover_empty_parent(tmp_path, monkeypatch):
+    from argus import lab
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    assert lab.discover() == []
+
+
+def test_lab_discover_name_matching(tmp_path, monkeypatch):
+    from argus import lab
+    (tmp_path / "bugbounty-lab101").mkdir()
+    (tmp_path / "lab").mkdir()
+    (tmp_path / "labs").mkdir()
+    (tmp_path / "my-lab").mkdir()
+    (tmp_path / "unrelated").mkdir()  # should NOT match
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    labs = lab.discover()
+    names = {l.name for l in labs}
+    assert "bugbounty-lab101" in names
+    assert "lab" in names
+    assert "labs" in names
+    assert "my-lab" in names
+    assert "unrelated" not in names
+
+
+def test_lab_discover_collects_entry_points(tmp_path, monkeypatch):
+    from argus import lab
+    d = tmp_path / "x-lab"
+    d.mkdir()
+    (d / "docker-compose.yml").write_text("version: '3'")
+    (d / "Makefile").write_text("default:\n\techo hi")
+    (d / "README.md").write_text("# X Lab\n\nLine 2\nLine 3\n")
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    labs = lab.discover()
+    assert len(labs) == 1
+    l = labs[0]
+    assert "docker-compose.yml" in l.entry_points
+    assert "Makefile" in l.entry_points
+    assert "# X Lab" in l.readme_head
+
+
+def test_lab_find_exact_wins_over_prefix(tmp_path, monkeypatch):
+    from argus import lab
+    (tmp_path / "lab").mkdir()
+    (tmp_path / "labs").mkdir()
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    assert lab.find("lab").name == "lab"
+    assert lab.find("labs").name == "labs"
+
+
+def test_lab_find_unique_prefix(tmp_path, monkeypatch):
+    from argus import lab
+    (tmp_path / "vercel-zero-lab").mkdir()
+    (tmp_path / "gitlab-lab").mkdir()
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    assert lab.find("vercel").name == "vercel-zero-lab"
+
+
+def test_lab_find_ambiguous_returns_none(tmp_path, monkeypatch):
+    from argus import lab
+    (tmp_path / "lab-one").mkdir()
+    (tmp_path / "lab-two").mkdir()
+    monkeypatch.setattr(lab, "LAB_PARENTS", (tmp_path,))
+    assert lab.find("lab") is None  # both match the prefix
+
+
+# ---------------------------------------------------------------------------
 # user commands (.md slash commands)
 # ---------------------------------------------------------------------------
 

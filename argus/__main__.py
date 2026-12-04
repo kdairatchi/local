@@ -59,6 +59,7 @@ COMMANDS = {
     "chain": "chain candidates from a proven finding: /chain <handle> <finding>  (passthrough to bbcli)",
     "replay": "replay a captured request: /replay <request-id>  (passthrough to bbcli)",
     "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
+    "lab": "list or open local lab environments: /lab  ·  /lab <name>  (read-only, never starts services)",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -98,6 +99,9 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
     ("Both modes · hunt cycle",
      ["intel", "scope", "dedup", "chain", "replay", "retest", "cvss"],
      "Pre-hunt intel, scope ops, dedup, chain-building, replay / retest, CVSS Base."),
+    ("Both modes · lab environments",
+     ["lab"],
+     "Discover and inspect local lab directories (read-only)."),
     ("Both modes · settings",
      ["mode", "model", "settings", "profile", "effort"],
      "Flip between modes, swap model / profile, see live config."),
@@ -746,6 +750,47 @@ def _handle_evidence(agent: Agent, arg: str, console: Console) -> None:
     written = evidence.capture(f, name, payload)
     console.print(f"  [ok]Captured[/] [accent]{written}[/] "
                   f"[muted]— bucket={f.bucket()}[/]")
+
+
+def _handle_lab(arg: str, console: Console) -> None:
+    """/lab              — list every lab directory under ~/
+       /lab <name>       — show entry points + README head for one lab
+                            (unique prefix match ok)
+
+    Read-only. Never starts services. Operator sees what's there and
+    picks the entry point themselves — safer than argus running a
+    docker-compose up on a lab that still has credentials in it.
+    """
+    from argus import lab as lab_mod
+    arg = arg.strip()
+    if not arg:
+        labs = lab_mod.discover()
+        if not labs:
+            console.print("  [muted]No labs found. Looking for dirs under ~/ matching "
+                          "/(^lab$|lab[-_]|[-_]lab$|lab\\d|labs?)/ (case-insensitive).[/]")
+            return
+        t = Table(box=None, padding=(0, 2))
+        t.add_column("name", style="accent")
+        t.add_column("entry points", style="muted")
+        t.add_column("path", style="muted")
+        for l in labs:
+            entries = ", ".join(l.entry_points[:4]) or "—"
+            t.add_row(l.name, entries, str(l.path))
+        console.print(Padding(t, (0, 0, 0, 2)))
+        return
+    l = lab_mod.find(arg)
+    if l is None:
+        console.print(f"  [err]No lab matches {arg!r} (exact or unique prefix).[/]")
+        console.print("  [muted]Run /lab to see every discovered lab.[/]")
+        return
+    console.print(f"  [accent]{l.name}[/] [muted]— {l.path}[/]")
+    if l.entry_points:
+        console.print(f"  [muted]Entry points:[/] {', '.join(l.entry_points)}")
+    else:
+        console.print("  [muted]No obvious entry points (docker-compose, Makefile, start.sh, …).[/]")
+    if l.readme_head:
+        console.print(Padding("[muted]── README head ──[/]", (1, 0, 0, 2)))
+        console.print(Padding(l.readme_head, (0, 0, 0, 2)))
 
 
 def _handle_cvss(arg: str, console: Console) -> None:
@@ -2120,6 +2165,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_intel(arg, console)
     elif cmd in ("dedup", "chain", "replay", "retest"):
         _handle_bbcli_passthrough(cmd, arg, console)
+    elif cmd == "lab":
+        _handle_lab(arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")
@@ -2369,6 +2416,13 @@ def main() -> None:
     if cfg.backend == "lmstudio":
         client = LMStudioClient(cfg.server_url, api_key=cfg.api_key)
         unreachable = f"LM Studio is not reachable at {cfg.server_url} — open the GUI and load a model"
+    elif cfg.backend == "exo":
+        # exo speaks the same OpenAI protocol as LM Studio — reuse the
+        # client, but hint its env-var pick order toward EXO_MODEL.
+        client = LMStudioClient(cfg.server_url, api_key=cfg.api_key or "exo")
+        unreachable = (f"exo is not reachable at {cfg.server_url} — "
+                       f"run `exo run` in another terminal, or set "
+                       f"ARGUS_SERVER_URL to a remote exo peer")
     else:
         client = LlamaClient(cfg.server_url)
         unreachable = f"llama-server is not reachable at {cfg.server_url}"

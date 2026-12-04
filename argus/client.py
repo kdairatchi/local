@@ -191,7 +191,9 @@ class LMStudioClient:
     def _pick_model(self) -> str:
         if self.model:
             return self.model
-        env = os.environ.get("LMSTUDIO_MODEL") or os.environ.get("ARGUS_MODEL")
+        env = (os.environ.get("LMSTUDIO_MODEL")
+               or os.environ.get("EXO_MODEL")
+               or os.environ.get("ARGUS_MODEL"))
         if env:
             self.model = env
             return env

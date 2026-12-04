@@ -978,6 +978,129 @@ def test_har_replay_classify_changed_on_body_shift(tmp_path, monkeypatch):
     assert har_replay._classify(r) == "changed"
 
 
+# ---------------------------------------------------------------------------
+# AGENTS.md autoload
+# ---------------------------------------------------------------------------
+
+def test_agents_md_discover_walks_upward(tmp_path, monkeypatch):
+    from argus import agents_md
+    root = tmp_path / "proj"
+    sub = root / "src" / "app"
+    sub.mkdir(parents=True)
+    (root / "AGENTS.md").write_text("project policy")
+    (sub / "AGENTS.md").write_text("subdir policy")
+    files = agents_md.discover(cwd=sub)
+    names = [str(f.path) for f in files]
+    # subdir first (most specific), root second
+    assert str(sub / "AGENTS.md") in names[0]
+    assert str(root / "AGENTS.md") in names[1]
+
+
+def test_agents_md_discover_includes_home(tmp_path, monkeypatch):
+    from argus import agents_md
+    home = tmp_path / "home"
+    (home / ".argus").mkdir(parents=True)
+    (home / ".argus" / "AGENTS.md").write_text("user-wide policy")
+    monkeypatch.setattr(Path, "home", lambda: home)
+    files = agents_md.discover(cwd=tmp_path / "empty")
+    paths = [str(f.path) for f in files]
+    assert any(".argus/AGENTS.md" in p for p in paths)
+
+
+def test_agents_md_truncates_large_file(tmp_path, monkeypatch):
+    from argus import agents_md
+    root = tmp_path / "proj"
+    root.mkdir()
+    (root / "AGENTS.md").write_text("x" * (agents_md.MAX_BYTES_PER_FILE + 500))
+    files = agents_md.discover(cwd=root)
+    assert files[0].truncated is True
+
+
+def test_agents_md_render_block_empty_on_no_files():
+    from argus.agents_md import render_block
+    assert render_block([]) == ""
+
+
+def test_agents_md_render_block_labels_each_file(tmp_path):
+    from argus.agents_md import render_block, AgentsFile
+    files = [
+        AgentsFile(path=tmp_path / "a" / "AGENTS.md", body="rule A"),
+        AgentsFile(path=tmp_path / "b" / "AGENTS.md", body="rule B"),
+    ]
+    out = render_block(files)
+    assert "## Workspace policy" in out
+    assert "rule A" in out and "rule B" in out
+
+
+# ---------------------------------------------------------------------------
+# @file / @folder expansion
+# ---------------------------------------------------------------------------
+
+def test_at_refs_expands_existing_file(tmp_path):
+    from argus.at_refs import expand
+    f = tmp_path / "hello.txt"
+    f.write_text("hi there")
+    rewritten, resolved = expand(f"Look at @{f}", cwd=tmp_path)
+    assert "hi there" in rewritten
+    assert resolved == [f.resolve()]
+
+
+def test_at_refs_leaves_nonexistent_literal(tmp_path):
+    from argus.at_refs import expand
+    text = "@openapi is a product name"
+    rewritten, resolved = expand(text, cwd=tmp_path)
+    assert rewritten == text
+    assert resolved == []
+
+
+def test_at_refs_expands_folder_listing(tmp_path):
+    from argus.at_refs import expand
+    (tmp_path / "a.py").write_text("")
+    (tmp_path / "b.py").write_text("")
+    rewritten, resolved = expand(f"@{tmp_path}", cwd=tmp_path)
+    assert "a.py" in rewritten and "b.py" in rewritten
+    assert resolved == [tmp_path.resolve()]
+
+
+def test_at_refs_truncates_large_file(tmp_path):
+    from argus import at_refs
+    f = tmp_path / "big.txt"
+    f.write_text("y" * (at_refs.MAX_BYTES_PER_REF + 500))
+    rewritten, resolved = at_refs.expand(f"@{f}", cwd=tmp_path)
+    assert "(truncated to" in rewritten
+
+
+def test_at_refs_respects_total_budget(tmp_path, monkeypatch):
+    from argus import at_refs
+    monkeypatch.setattr(at_refs, "MAX_BYTES_TOTAL", 500)
+    f1 = tmp_path / "a.txt"; f1.write_text("x" * 400)
+    f2 = tmp_path / "b.txt"; f2.write_text("y" * 400)
+    rewritten, _ = at_refs.expand(f"@{f1} and @{f2}", cwd=tmp_path)
+    assert "budget" in rewritten
+
+
+# ---------------------------------------------------------------------------
+# plan mode (unit test on Agent — needs full agent machinery)
+# ---------------------------------------------------------------------------
+
+def test_plan_mode_default_off_then_toggle(tmp_path, monkeypatch):
+    """Minimal — just Agent.plan_mode attribute presence & default."""
+    from argus.agent import Agent
+    from argus.config import Config
+    from argus.permissions import Permissions
+    # Build the smallest possible agent that doesn't try to reach a backend.
+    cfg = Config(home_dir=tmp_path, kv_dir=str(tmp_path / "kv"),
+                 digest_in_context=False, shared_skill_dirs=[])
+    # Skip real backend — just assert the attribute shape.
+    class _NoClient:
+        def count_tokens(self, t): return len(t) // 4
+    perms = Permissions(cfg.auto_allow, lambda n, a: "n")
+    agent = Agent(cfg, _NoClient(), perms)
+    assert agent.plan_mode is False
+    agent.plan_mode = True
+    assert agent.plan_mode is True
+
+
 def test_har_replay_summary_groups_verdicts(tmp_path, monkeypatch):
     from argus import har_replay
     rep = har_replay.ReplayReport(handle="x", finding_id="a",

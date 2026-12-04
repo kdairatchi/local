@@ -63,6 +63,9 @@ COMMANDS = {
     "replay": "replay a captured request: /replay <request-id>  (passthrough to bbcli)",
     "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
     "lab": "list, inspect, or launch local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  (safe-entry allowlist)",
+    "plan": "plan mode — tool calls return stub results so the model drafts without executing: /plan [on|off]",
+    "cost": "transparency meter: tokens, turns, tool calls, elapsed for this session",
+    "review": "adversarial self-review of the last assistant turn: /review [additional-focus]",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -94,8 +97,11 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["mcp", "doctor", "commands"],
      "Check the MCP stdio server, the full argus environment, and user slash commands."),
     ("AI mode · tool recovery",
-     ["revert"],
-     "Undo the last file-mutating tool call."),
+     ["revert", "plan"],
+     "Undo the last file-mutating tool call; plan mode stubs tool calls so you can draft without running them."),
+    ("AI mode · reflection",
+     ["review", "cost"],
+     "Adversarial self-review of the last assistant turn; transparency meter for tokens/turns/time."),
     ("Both modes · session export + evidence",
      ["export", "share", "evidence"],
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
@@ -753,6 +759,101 @@ def _handle_evidence(agent: Agent, arg: str, console: Console) -> None:
     written = evidence.capture(f, name, payload)
     console.print(f"  [ok]Captured[/] [accent]{written}[/] "
                   f"[muted]— bucket={f.bucket()}[/]")
+
+
+def _handle_plan(agent: Agent, arg: str, console: Console) -> None:
+    """/plan on | off | (no arg → toggle + show)
+
+    Plan mode disables tool dispatch — the model can draft its approach
+    without actually running write_file, bbcli, rscan, etc. Any tool
+    call made while on returns a stub result. Flip off to execute.
+    """
+    arg = arg.strip().lower()
+    if arg == "on":
+        agent.plan_mode = True
+    elif arg == "off":
+        agent.plan_mode = False
+    elif arg == "":
+        agent.plan_mode = not agent.plan_mode
+    else:
+        console.print(f"  [err]Usage: /plan [on|off][/]")
+        return
+    marker = "err" if agent.plan_mode else "ok"
+    tail = ("tools will run normally" if not agent.plan_mode
+            else "tool calls return stub results — flip off to execute")
+    console.print(f"  [{marker}]plan mode: {'ON' if agent.plan_mode else 'OFF'}[/] "
+                  f"[muted]— {tail}[/]")
+
+
+def _handle_cost(agent: Agent, console: Console) -> None:
+    """/cost — rough token / time meter for this session.
+
+    Reads client Timings from the conversation's recorded turns.
+    Local backends are zero-dollar — rates aren't exposed today;
+    this is a transparency surface, not an invoice.
+    """
+    conv = agent.conv
+    turns = conv.compactions + 1
+    # Count messages by role.
+    counts: dict[str, int] = {}
+    for m in conv.messages:
+        r = m.get("role", "?")
+        counts[r] = counts.get(r, 0) + 1
+    # Tool calls.
+    tool_calls = sum(len(m.get("tool_calls") or []) for m in conv.messages)
+    # Approximate prompt tokens — the agent tracks pending_tokens on conv.
+    pending = getattr(conv, "pending_tokens", 0)
+    elapsed = int(time.time() - agent.created)
+
+    t = Table(box=None, padding=(0, 2))
+    t.add_column("", style="muted"); t.add_column("", style="accent")
+    t.add_row("session id", agent.session_id)
+    t.add_row("mode", agent.mode)
+    t.add_row("backend", agent.cfg.backend)
+    t.add_row("profile", agent.profile.name)
+    t.add_row("elapsed", f"{elapsed // 60}m {elapsed % 60}s")
+    t.add_row("turns / compactions", f"{turns} / {conv.compactions}")
+    t.add_row("messages", str(sum(counts.values())))
+    for role in ("user", "assistant", "tool"):
+        if role in counts:
+            t.add_row(f"  {role}", str(counts[role]))
+    t.add_row("tool calls", str(tool_calls))
+    t.add_row("pending tokens (approx)", f"{pending:,}")
+    console.print(Padding(t, (0, 0, 0, 2)))
+    console.print("  [muted]Local backends: zero dollar cost. Remote API "
+                  "rate cards aren't wired here — set them per-backend if "
+                  "you want a $ figure.[/]")
+
+
+def _handle_review(agent: Agent, arg: str, ui: TerminalUI, console: Console) -> None:
+    """/review [prompt] — adversarial self-review of the last turn.
+
+    Instructs the model to reread its last assistant turn and attack
+    it: what's unverified, what's hand-waved, what would a skeptical
+    reviewer reject? Pulls in the `skeptic` skill if it's registered.
+    """
+    # Find the last assistant message with actual content.
+    last_assistant = ""
+    for m in reversed(agent.conv.messages):
+        if m.get("role") == "assistant" and (m.get("content") or "").strip():
+            last_assistant = m["content"]
+            break
+    if not last_assistant:
+        console.print("  [muted]No prior assistant turn to review.[/]")
+        return
+    extra = arg.strip() or "look hard for unsupported claims, false positives, and anything a bounty triager would reject"
+    prompt = (
+        "## Self-review\n\n"
+        f"Your previous answer:\n\n> {last_assistant[:4000]}\n\n"
+        f"Reread it adversarially — {extra}. "
+        "Load the `skeptic` skill if it's registered. "
+        "Output: a bullet list of concrete concerns, each with "
+        "(a) the exact claim or action that's problematic, "
+        "(b) why it's problematic, "
+        "(c) what would fix it. "
+        "If the answer holds up, say so in one sentence and stop."
+    )
+    run_turn(agent, prompt, ui, console)
 
 
 def _handle_lab(arg: str, console: Console) -> None:
@@ -2296,6 +2397,12 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_bbcli_passthrough(cmd, arg, console)
     elif cmd == "lab":
         _handle_lab(arg, console)
+    elif cmd == "plan":
+        _handle_plan(agent, arg, console)
+    elif cmd == "cost":
+        _handle_cost(agent, console)
+    elif cmd == "review":
+        _handle_review(agent, arg, ui, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")
@@ -2420,6 +2527,19 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
 def run_turn(agent: Agent, text: str, ui: TerminalUI, console: Console) -> None:
     ui.turn_begin()
     interrupted = False
+    # Expand @file / @folder references in the user's text before sending.
+    # Non-resolving @tokens are left literal so a product name like
+    # `@openapi` isn't mangled. Each resolved path gets a short note.
+    try:
+        from argus.at_refs import expand as _expand_refs
+        new_text, resolved = _expand_refs(text)
+        if resolved:
+            paths = ", ".join(f"{p}" for p in resolved[:5])
+            tail = "" if len(resolved) <= 5 else f" (+{len(resolved) - 5} more)"
+            console.print(f"  [muted]Expanded @refs:[/] {paths}{tail}")
+            text = new_text
+    except Exception:
+        pass
     try:
         agent.run_turn(text)
     except KeyboardInterrupt:

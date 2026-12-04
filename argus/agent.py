@@ -149,6 +149,10 @@ class Agent:
         # scoped; cleared on new_session().
         from argus.undo import UndoJournal
         self.undo: UndoJournal | None = None
+        # Plan mode — when True, _run_tool returns a stub "tool skipped
+        # (plan mode)" result without dispatching. Lets the model draft
+        # its approach without touching the host. Toggled via /plan.
+        self.plan_mode: bool = False
         self.store = SessionStore(cfg.sessions_dir)
         # None = unknown until the first save; False once the server says unsupported.
         self.kv_enabled: bool | None = None if cfg.kv_cache else False
@@ -177,6 +181,16 @@ class Agent:
                     append = (append + "\n\n" + block).strip()
             except Exception:
                 pass  # journal missing / bbcli unreachable — fall through quietly
+        # AGENTS.md autoload — walk cwd upward + ~/.argus/AGENTS.md, same
+        # precedence model as Claude Code's CLAUDE.md. Project overrides win.
+        try:
+            from argus.agents_md import discover as _agents_discover, render_block as _agents_block
+            agents_files = _agents_discover()
+            agents_text = _agents_block(agents_files)
+            if agents_text:
+                append = (append + "\n\n" + agents_text).strip()
+        except Exception:
+            pass
         self.conv = Conversation(
             build_system_prompt(self.skills, self.memory, self.profile, append))
         self.conv.pending_tokens = estimate_tokens(self.conv.system_prompt) + \
@@ -366,6 +380,15 @@ class Agent:
                 result = ToolResult(f"Error: {e}", False)
             if args is not None:
                 self.ui.tool_start(name, args)
+                if self.plan_mode:
+                    msg = (f"Tool skipped: plan mode is on. Argus did not run "
+                           f"{name}. Draft the approach, then /plan off to "
+                           f"execute.")
+                    result = ToolResult(msg, True)
+                    text = truncate_output(result.text, self.cfg.tool_output_max_tokens,
+                                            self.client.count_tokens, self.outputs)
+                    self.ui.tool_done(name, result)
+                    return ToolResult(text, True), False
                 if not self.permissions.check(tool, args):
                     return ToolResult("The user denied this tool call.", False), True
                 # Undo capture — before any file-mutating tool, snapshot the

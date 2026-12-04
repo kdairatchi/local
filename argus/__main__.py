@@ -49,6 +49,8 @@ COMMANDS = {
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "prompts": "named prompt templates: /prompts  ·  /prompts show|save|use|delete <name>  ·  /prompts install  — saved attack-methodology prompts with {{var}} templating",
     "phases": "hunt phase catalog: /phases  ·  /phases <name>  ·  /phases --category <cat>  — recon / audit / exploit / finalize with impact-floor + auth signaling",
+    "oob": "out-of-band channel for blind SSRF/RCE/XSS: /oob start [--count N]  ·  /oob status  ·  /oob hits [sid]  ·  /oob stop <sid>  — wraps interactsh-client, hits stored at ~/.argus/oob/<sid>/",
+    "fzf": "interactive picker (requires fzf): /fzf target | prompt | phase  — pipes the matching list through fzf and runs the deep view on the selection",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -118,11 +120,11 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      "Dossier for triagers, local sharing with clipboard copy, PoC evidence bucket."),
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
-      "capture", "import", "search", "smart", "phases"],
+      "capture", "import", "search", "smart", "phases", "oob"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
-     ["target", "dashboard"],
+     ["target", "dashboard", "fzf"],
      "Scaffold ~/claude-bug-bounty/targets/<handle>/ · one-screen or "
      "per-handle view of findings, evidence, scope snapshots, retro."),
     ("Both modes · hooks + starter packs",
@@ -1664,6 +1666,215 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_fzf(arg: str, agent: "Agent", console: Console) -> None:
+    """/fzf <source>  — interactive picker piped through fzf.
+
+    Sources:
+      target    pick from scaffolded ~/claude-bug-bounty/targets/<h>/
+      prompt    pick a saved prompt template (then prints body)
+      phase     pick a phase (then runs /phases <name> deep view)
+
+    Falls back with a one-line error if fzf isn't installed.
+    """
+    import shlex
+    from argus import fzf_pick
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /fzf target | prompt | phase[/]")
+        return
+    if not fzf_pick.available():
+        console.print("  [err]fzf not installed[/] "
+                       "[muted](apt install fzf · or brew install fzf)[/]")
+        return
+
+    source = tokens[0].lower()
+
+    if source == "target":
+        from argus import targets as targets_mod
+        rows = [(r["handle"], f"{r['handle']:<30s} "
+                               f"recon={r['recon_files']:>3d} "
+                               f"findings={r['finding_files']:>3d}")
+                for r in targets_mod.list_all()]
+        if not rows:
+            console.print("  [muted]No scaffolded targets. "
+                           "[accent]/target add <handle>[/] [muted]first.[/]")
+            return
+        picks = fzf_pick.pick(rows, prompt="target> ")
+        if not picks:
+            console.print("  [muted]cancelled[/]")
+            return
+        _handle_target(f"show {picks[0].key}", console)
+        return
+
+    if source == "prompt":
+        from argus import prompts as prompts_mod
+        rows = [(p.name, f"{p.name:<22s} [{p.category or '·':<10s}] "
+                          f"{p.short(limit=60)}")
+                for p in prompts_mod.list_all()]
+        if not rows:
+            console.print("  [muted]No prompts. "
+                           "[accent]/prompts install[/] [muted]first.[/]")
+            return
+        picks = fzf_pick.pick(rows, prompt="prompt> ")
+        if not picks:
+            console.print("  [muted]cancelled[/]")
+            return
+        _handle_prompts(f"show {picks[0].key}", agent, console)
+        return
+
+    if source == "phase":
+        from argus import phases as phases_mod
+        rows = []
+        for p in phases_mod.PHASES:
+            prod = "✓" if p.produces_findings else "·"
+            auth = "auth" if p.needs_auth else "    "
+            rows.append((
+                p.name,
+                f"{p.name:<16s} [{p.category:<8s}] [{prod}] [{auth}] "
+                f"{p.summary[:60]}",
+            ))
+        picks = fzf_pick.pick(rows, prompt="phase> ")
+        if not picks:
+            console.print("  [muted]cancelled[/]")
+            return
+        _handle_phases(picks[0].key, console)
+        return
+
+    console.print(f"  [err]Unknown /fzf source: {source}[/] "
+                   "[muted](target | prompt | phase)[/]")
+
+
+def _handle_oob(arg: str, console: Console) -> None:
+    """/oob start [--count N] [--server <host>]  — spawn interactsh-client
+    /oob status                                    — list sessions + hit counts
+    /oob hits [sid] [-n N]                         — show recent interactions
+    /oob stop <sid>                                — terminate a session
+
+    The out-of-band channel for blind SSRF / RCE / XSS. Each session
+    gets its own payload URL and a hits file at
+    ~/.argus/oob/<sid>/interactions.jsonl.
+    """
+    import shlex
+    from argus import oob
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens or tokens[0] == "status":
+        rows = oob.status()
+        if not rows:
+            console.print("  [muted]No OOB sessions. "
+                           "[accent]/oob start[/] [muted]to spawn one.[/]")
+            return
+        t = Table(box=None, padding=(0, 1), expand=False)
+        t.add_column("sid", style="accent", max_width=18, overflow="ellipsis")
+        t.add_column("alive", style="muted", width=5)
+        t.add_column("url", style="accent", max_width=44, overflow="ellipsis")
+        t.add_column("hits", style="muted", justify="right", width=5)
+        t.add_column("started", style="muted", max_width=20)
+        for r in rows:
+            alive = "[ok]✓[/]" if r.alive else "[err]·[/]"
+            hits_cell = f"[err]{r.hit_count}[/]" if r.hit_count else "·"
+            t.add_row(r.sid, alive, r.url, hits_cell, r.started_at)
+        console.print(Padding(t, (0, 0, 0, 2)))
+        console.print(f"  [muted]{len(rows)} session(s) · {oob.OOB_ROOT}[/]")
+        return
+
+    sub = tokens[0]
+
+    if sub == "start":
+        count = 1
+        server = None
+        i = 1
+        while i < len(tokens):
+            if tokens[i] == "--count" and i + 1 < len(tokens):
+                try:
+                    count = int(tokens[i + 1])
+                except ValueError:
+                    console.print(f"  [err]--count expects int, got "
+                                   f"{tokens[i+1]!r}[/]")
+                    return
+                i += 2; continue
+            if tokens[i] == "--server" and i + 1 < len(tokens):
+                server = tokens[i + 1]; i += 2; continue
+            console.print(f"  [err]Unknown /oob start flag: {tokens[i]}[/]")
+            return
+        try:
+            s = oob.start(count=count, server=server)
+        except (FileNotFoundError, RuntimeError) as e:
+            console.print(f"  [err]{e}[/]")
+            return
+        console.print(f"  [ok]OOB session started[/] [muted]— sid={s.sid} "
+                       f"pid={s.pid}[/]")
+        console.print(f"  [accent]Payload URL:[/] "
+                       f"[err]{s.url}[/] "
+                       "[muted](drop into your SSRF / RCE probe)[/]")
+        console.print(f"  [muted]Hits file: {s.interactions_file}[/]")
+        console.print(f"  [muted]Check: [accent]/oob status[/] · "
+                       f"[accent]/oob hits {s.sid}[/][/]")
+        return
+
+    if sub == "hits":
+        sid = ""
+        n = 20
+        i = 1
+        while i < len(tokens):
+            if tokens[i] == "-n" and i + 1 < len(tokens):
+                try:
+                    n = int(tokens[i + 1])
+                except ValueError:
+                    console.print(f"  [err]-n expects int, got "
+                                   f"{tokens[i+1]!r}[/]")
+                    return
+                i += 2; continue
+            if not sid:
+                sid = tokens[i]
+                i += 1; continue
+            console.print(f"  [err]Unknown /oob hits arg: {tokens[i]}[/]")
+            return
+        rows = oob.hits(sid or None)
+        if not rows:
+            console.print("  [muted]No interactions yet.[/]")
+            return
+        t = Table(box=None, padding=(0, 1), expand=False)
+        t.add_column("ts", style="muted", max_width=20)
+        t.add_column("sid", style="muted", max_width=14, overflow="ellipsis")
+        t.add_column("proto", style="accent", width=6)
+        t.add_column("unique-id", style="muted", max_width=20,
+                      overflow="ellipsis")
+        t.add_column("remote", style="muted", max_width=30, overflow="ellipsis")
+        for r in rows[:n]:
+            remote = (r.raw.get("remote-address") or r.raw.get("remote_addr")
+                      or "")
+            t.add_row(r.timestamp[:19], r.sid, r.protocol,
+                       r.full_id, str(remote))
+        console.print(Padding(t, (0, 0, 0, 2)))
+        console.print(f"  [muted]{len(rows)} total interactions · "
+                       f"showing {min(n, len(rows))}[/]")
+        return
+
+    if sub == "stop":
+        if len(tokens) < 2:
+            console.print("  [err]Usage: /oob stop <sid>[/]")
+            return
+        ok = oob.stop(tokens[1])
+        if ok:
+            console.print(f"  [ok]Terminated[/] [muted]{tokens[1]}[/]")
+        else:
+            console.print(f"  [err]No such session or already dead: "
+                           f"{tokens[1]}[/]")
+        return
+
+    console.print(f"  [err]Unknown /oob subcommand: {sub}[/]")
 
 
 def _handle_chain_plan(arg: str, agent: "Agent", console: Console) -> None:
@@ -3779,6 +3990,10 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_prompts(arg, agent, console)
     elif cmd == "phases":
         _handle_phases(arg, console)
+    elif cmd == "oob":
+        _handle_oob(arg, console)
+    elif cmd == "fzf":
+        _handle_fzf(arg, agent, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

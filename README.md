@@ -125,6 +125,9 @@ Grouped in `/help`. The highlights:
 - `/recon snapshot <handle>` — freeze current recon state to `~/.argus/recon-snapshots/<handle>/<epoch>/`
 - `/recon diff <handle>` — show added / removed lines in priority-0 + 1 files since the last snapshot (raw crawl dumps like `all.txt` are excluded — too noisy); order-insensitive so a re-sort between crawls doesn't show as change
 - `/recon pivot <handle>` — ranked "hunt these next" queue: vuln classes with live recon signal AND no prior public report on this program; sorted by hit count desc
+- `/chain plan <handle> --from <vuln_class>` — chain planner. Gathers prior journal findings, prior public reports, recon pivot candidates, and any live `/oob` URLs, then hands a structured prompt to the model. Every hop must cite a specific input. Not a generic ladder.
+- `/oob start [--count N]` · `/oob status` · `/oob hits [sid]` · `/oob stop <sid>` — wraps `interactsh-client`. Each session gets a payload URL stored at `~/.argus/oob/<sid>/`. Chain plan pulls live URLs automatically.
+- `/fzf target | prompt | phase` — pipe the matching list through fzf for interactive narrowing; runs the deep view on your selection
 - `/smart <handle> [--run]` — router picks phase + runtime from retro state
 - `/cvss <vector>` — pure-Python CVSS 3.1 Base
 - `/scope diff <handle>` — live vs. last snapshot

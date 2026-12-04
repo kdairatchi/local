@@ -28,6 +28,11 @@ from argus.recon_summary import (TARGETS_ROOT, _query_reports_db,
                                    pivot, summarize)
 from argus.target_picker import SHARED_JOURNAL, _is_sane_handle
 
+try:
+    from argus.oob import status as _oob_status
+except Exception:  # pragma: no cover
+    _oob_status = None  # type: ignore[assignment]
+
 
 WINDOW_DAYS = 30
 
@@ -49,6 +54,10 @@ class ChainInputs:
     pivot_candidates: list[dict] = field(default_factory=list)
     recon_priority_files: list[str] = field(default_factory=list)
     scope_md_present: bool = False
+    # Live OOB payload URLs — if the operator has a running interactsh
+    # session, the chain plan should name it as the kill-signal channel
+    # for any blind primitive. Populated from argus.oob.status().
+    oob_urls: list[str] = field(default_factory=list)
 
     @property
     def summary_line(self) -> str:
@@ -126,6 +135,17 @@ def plan_inputs(handle: str, from_class: str) -> ChainInputs:
             })
 
     inputs.scope_md_present = (TARGETS_ROOT / handle / "SCOPE.md").exists()
+
+    # Pull live OOB payload URLs — any running interactsh session is a
+    # valid kill-signal channel for a blind hop.
+    if _oob_status is not None:
+        try:
+            for s in _oob_status():
+                if s.alive:
+                    inputs.oob_urls.append(s.url)
+        except Exception:
+            pass
+
     return inputs
 
 
@@ -160,6 +180,12 @@ def render_plan_prompt(inputs: ChainInputs) -> str:
                   if inputs.scope_md_present
                   else "SCOPE.md MISSING — ask operator to confirm each "
                        "hop's asset is in-scope before probing")
+    oob_note = (f"Live OOB payload(s): {', '.join(inputs.oob_urls)} — use "
+                 "one of these for any blind hop's kill-signal channel"
+                 if inputs.oob_urls
+                 else "No live OOB session — start one with "
+                      "`/oob start` before proposing a blind hop; without "
+                      "an OOB channel a blind primitive can't be confirmed")
 
     return f"""Chain-plan the next hops on `{inputs.handle}` starting from a proven
 `{inputs.from_class}` primitive.
@@ -184,6 +210,9 @@ Prior classes to AVOID re-reporting: {', '.join(prior_classes) or '(none)'}
 
 ### Scope check
 {scope_note}
+
+### OOB channel
+{oob_note}
 
 ### Produce
 List the 3 most-impactful chain hops, strongest first. For EACH hop:

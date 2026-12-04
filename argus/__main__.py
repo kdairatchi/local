@@ -52,7 +52,7 @@ COMMANDS = {
     "oob": "out-of-band channel for blind SSRF/RCE/XSS: /oob start [--count N]  ·  /oob status  ·  /oob hits [sid]  ·  /oob stop <sid>  — wraps interactsh-client, hits stored at ~/.argus/oob/<sid>/",
     "fzf": "interactive picker (requires fzf): /fzf target | prompt | phase  — pipes the matching list through fzf and runs the deep view on the selection",
     "rce": "classify gf-rce URLs by sub-class: /rce classify <handle> [--probes]  ·  /rce probe <url>  — cgi-cmd-inj / server-eval / command-injection / deserialization / template-inject / ssrf-adjacent, probes substitute a live /oob payload",
-    "tools": "inventory of ~/tools grouped by phase: /tools  ·  /tools --phase <name>  ·  /tools --unmapped  — static mapping in argus/tool_audit.py; extend when ~/tools grows",
+    "tools": "two inventories: /tools  (~/tools grouped by phase)  ·  /tools --phase <name>  ·  /tools --unmapped  ·  /tools --bbcli  (~/claude-bug-bounty/tools grouped by function tag — platform-h1, programs-db, scope-mgmt, reports, intel, …)  ·  /tools --bbcli --tag <name>  ·  /tools --bbcli --grep <substring>",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -1671,13 +1671,22 @@ def _handle_cvss(arg: str, console: Console) -> None:
 
 
 def _handle_tools(arg: str, console: Console) -> None:
-    """/tools                    — list ~/tools entries grouped by phase
-    /tools --phase <name>        — show just tools for one phase
-    /tools --unmapped            — tools on disk with no catalog entry
+    """/tools                            — list ~/tools entries by phase
+    /tools --phase <name>                — one phase only
+    /tools --unmapped                    — ~/tools entries with no catalog entry
+    /tools --bbcli                       — list ~/claude-bug-bounty/tools/
+                                           grouped by function tag
+                                           (platform-h1, programs-db,
+                                            scope-mgmt, reports, …)
+    /tools --bbcli --tag <name>          — one function tag only
+    /tools --bbcli --grep <substring>    — filter the bbcli list
 
-    Static mapping — each tool ↔ phase lives in argus/tool_audit.py.
-    When ~/tools grows, add the new entry there so the catalog stays
-    visible.
+    Two parallel catalogs:
+      ~/tools               external OSS CLIs — tag by hunt phase
+      ~/claude-bug-bounty/  first-party scripts — tag by function
+
+    Both mappings live in argus/{tool_audit,bbcli_tools_audit}.py so
+    the catalog is visible, not hidden in a scanner wrapper.
     """
     import shlex
     from argus import tool_audit, phases as phases_mod
@@ -1690,6 +1699,9 @@ def _handle_tools(arg: str, console: Console) -> None:
 
     only_phase = ""
     unmapped_only = False
+    bbcli_mode = False
+    only_tag = ""
+    grep = ""
     i = 0
     while i < len(tokens):
         t = tokens[i]
@@ -1697,7 +1709,53 @@ def _handle_tools(arg: str, console: Console) -> None:
             only_phase = tokens[i + 1].strip().lower(); i += 2; continue
         if t == "--unmapped":
             unmapped_only = True; i += 1; continue
+        if t == "--bbcli":
+            bbcli_mode = True; i += 1; continue
+        if t == "--tag" and i + 1 < len(tokens):
+            only_tag = tokens[i + 1].strip().lower(); i += 2; continue
+        if t == "--grep" and i + 1 < len(tokens):
+            grep = tokens[i + 1].strip().lower(); i += 2; continue
         console.print(f"  [err]Unknown /tools flag: {t}[/]")
+        return
+
+    # bbcli-workspace mode: ~/claude-bug-bounty/tools/
+    if bbcli_mode:
+        from argus import bbcli_tools_audit
+        from argus.bbcli_tools_audit import _RULES as _BB_RULES
+        b = bbcli_tools_audit.audit()
+        if b.missing:
+            console.print(f"  [err]No bbcli tools dir at {b.root}[/]")
+            return
+        buckets = b.by_tag
+        total = sum(len(v) for v in buckets.values())
+        console.print(f"  [muted]Scanned[/] [accent]{total}[/] "
+                       f"[muted]entries in {b.root}[/]")
+        order = [t for t, _ in _BB_RULES] + ["directory", "misc"]
+        for tag in order:
+            if tag not in buckets:
+                continue
+            if only_tag and tag != only_tag:
+                continue
+            rows = buckets[tag]
+            if grep:
+                rows = [r for r in rows if grep in r.name.lower()]
+                if not rows:
+                    continue
+            # misc/directory in muted color — not the point of this view.
+            marker = f"[accent]{tag}[/]" if tag not in ("misc",
+                                                         "directory") \
+                      else f"[muted]{tag}[/]"
+            console.print(f"  {marker} [muted]({len(rows)})[/]")
+            # Short mode for misc/directory (names only), full for named tags.
+            if tag in ("misc", "directory") and not only_tag and not grep:
+                preview = ", ".join(r.name for r in rows[:8])
+                tail = f" [muted]+ {len(rows) - 8} more[/]" if len(rows) > 8 else ""
+                console.print(f"    [muted]{preview}{tail}[/]")
+            else:
+                line = ", ".join(r.name for r in rows)
+                console.print(f"    [muted]{line}[/]")
+        if only_tag and only_tag not in buckets:
+            console.print(f"  [err]No bbcli tag {only_tag!r}[/]")
         return
 
     a = tool_audit.audit()

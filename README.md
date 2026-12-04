@@ -164,8 +164,9 @@ Grouped in `/help`. The highlights:
 - **exploit** (12): `http-fuzz` · `xss` · `rce` · `ssrf` · `sqli` · `idor` (auth-needed, last-resort) · `auth-bypass` · `lfi` · `cve-match` · `subdomain-takeover` · `cors-misconfig` · `cloud-bucket`
 - **finalize** (4): `chain-build` · `retest` · `dedupe-check` · `report-draft`
 
-**Tool inventory**
-- `/tools` — lists every entry in `~/tools/` grouped by phase. Zero unmapped on the maintainer's machine (89/89 mapped). Static mapping in `argus/tool_audit.py`; extend when `~/tools` grows.
+**Tool inventory** — two parallel catalogs
+- `/tools` — `~/tools/` (external OSS CLIs) grouped by hunt phase. Zero unmapped on the maintainer's machine (89/89). Static mapping in `argus/tool_audit.py`; extend when `~/tools` grows.
+- `/tools --bbcli` — `~/claude-bug-bounty/tools/` (first-party helpers) grouped by function tag: `platform-h1`, `programs-db`, `scope-mgmt`, `target-picking`, `reports`, `intel`, `scanners`, `arsenal`, `fuzz`, `sandbox`, `bench`, `jsattack`, `wrappers`. Each H1-specific tool (`h1_idor_scanner.py`, `h1_oauth_tester.py`, `h1_race.py`, `hackerone_api.py`, …) lives under `platform-h1`; `new_target.sh` under `target-setup`. Mapping in `argus/bbcli_tools_audit.py`.
 
 - `/phases` — full categorized listing
 - `/phases <name>` — deep view (summary, vuln classes, related commands, auth signal)

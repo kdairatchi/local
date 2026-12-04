@@ -38,8 +38,12 @@ def test_recon_role_forbids_probing() -> None:
     # these words disappear, the profile has drifted into pentest.
     assert "surface mapping only" in role
     assert "do not exploit" in role
-    assert "no fuzzing" in focus or "no payloads" in focus or \
-            "no payload fuzzer" in focus
+    # The focus must forbid probing in some phrasing. Accept any of
+    # the common wordings used across focus revisions.
+    assert any(phrase in focus for phrase in (
+        "no fuzzing", "no payloads", "no payload fuzzer",
+        "no payload fuzzing", "never run exploits",
+    ))
 
 
 def test_research_profile_signals_depth() -> None:

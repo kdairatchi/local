@@ -86,7 +86,7 @@ COMMANDS = {
     "resume": "resume a session: /resume <number|id>",
     "rename": "rename the current session: /rename <title>",
     "delete": "delete a saved session: /delete <number|id>",
-    "profile": f"show or switch role preset, starts a new session ({', '.join(PROFILES)})",
+    "profile": f"show or switch role preset ({', '.join(PROFILES)})  ·  /profile audit [<name>]  — shows expected tool/skill references each profile is missing from its role/focus",
     "effort": f"show or set reasoning effort ({', '.join(EFFORT_LEVELS)})",
     "context": "show context usage",
     "compact": "summarize and restart the context now",
@@ -4396,6 +4396,45 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
             agent.effort = arg or agent.effort
             console.print(f"  Reasoning effort: [accent]{agent.effort}[/]")
     elif cmd == "profile":
+        # Sub-command: /profile audit [<name>] — shows which expected
+        # tool/skill references each profile is missing.
+        if arg.strip().split(" ", 1)[0] == "audit":
+            from argus import profile_audit
+            rest = arg.strip().split(" ", 1)
+            only = rest[1].strip() if len(rest) > 1 else ""
+            audits = (profile_audit.audit_all() if not only
+                       else [profile_audit.audit_one(only)]) if (
+                          not only or only in PROFILES) else []
+            if not audits:
+                console.print(f"  [err]Unknown profile {only!r}. "
+                               f"Known: {', '.join(PROFILES)}[/]")
+                return True
+            for a in audits:
+                pct = int(a.coverage * 100)
+                mcount = len(a.missing)
+                active = "[ok]●[/]" if a.name == agent.profile.name \
+                          else "[muted]·[/]"
+                console.print(f"  {active} [accent]{a.name:9s}[/] "
+                               f"[muted]coverage={pct}%  "
+                               f"present={len(a.present)}  "
+                               f"missing={mcount}[/]")
+                if not a.refs:
+                    console.print(f"    [muted]No expected references "
+                                   "declared for this profile.[/]")
+                    continue
+                if a.missing:
+                    console.print(f"    [muted]Missing from role/focus:[/]")
+                    for r in a.missing:
+                        console.print(f"      [err]-[/] "
+                                       f"[accent]{r.name}[/] "
+                                       f"[muted]({r.category})[/]")
+                if a.present and only:
+                    console.print(f"    [muted]Already referenced:[/]")
+                    for r in a.present:
+                        console.print(f"      [ok]+[/] "
+                                       f"[accent]{r.name}[/] "
+                                       f"[muted]({r.category})[/]")
+            return True
         if not arg:
             # One-line role summary per profile so the choice is readable.
             _PROFILE_HINTS = {

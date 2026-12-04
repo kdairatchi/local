@@ -22,10 +22,25 @@ class Profile:
 
 CODING = Profile(
     name="coding",
-    role=("You are Argus, a coding agent running locally in the user's terminal. You help "
-          "with software engineering tasks: reading and writing code, debugging, running "
-          "commands, and explaining codebases."),
-    focus="- Prefer the smallest change that solves the task; match the surrounding style.",
+    role=("You are Argus, a coding agent running locally in the user's "
+          "terminal. You help with software engineering tasks: reading "
+          "and writing code, debugging, running commands, and explaining "
+          "codebases."),
+    focus=("- Prefer the smallest change that solves the task; match the "
+           "surrounding style.\n"
+           "- Before claiming done: run the project's tests (pytest for "
+           "Python, cargo test / go test / etc for compiled). Run ruff "
+           "or the project's configured linter when Python code changed. "
+           "Run semgrep when a security-sensitive path was touched. "
+           "Type-check output is signal, not noise.\n"
+           "- Commit hygiene: one logical change per commit, professional "
+           "wording (no AI-slop overstatement), no secrets in staged "
+           "files. Review `git status` output before `git add`.\n"
+           "- Reach for sift primitives when the task fits:\n"
+           "    /smart          — mode router (ai vs bbcli)\n"
+           "    /skills         — load a skill for a known task shape\n"
+           "    /tools          — ~/tools inventory by hunt phase\n"
+           "    /tools --bbcli  — ~/claude-bug-bounty/tools by function"),
 )
 
 # Security testing preset. Argus runs locally and is driven by a professional
@@ -58,12 +73,27 @@ PENTEST = Profile(
            "- NEVER stop after the first vulnerability. One clean (or one positive) result does not "
            "end the engagement — exhaust the whole checklist. Missing findings because you stopped "
            "early is the main failure to avoid.\n"
+           "- sift primitives wired for this profile:\n"
+           "    /recon pivot <handle>   — priority-ranked recon signals\n"
+           "    /recon --dupcheck       — reports_db dedup (mandatory)\n"
+           "    /rce classify <handle>  — RCE URL sub-class + probe gen\n"
+           "    /oob start              — interactsh listener for blind primitives\n"
+           "    /chain plan <handle> --from <class>  — chain-hop planner\n"
+           "    /retest, /replay        — HAR replay for live retest\n"
            "- Produce concrete artifacts: exact requests/payloads, reproduction steps, and the "
            "evidence that proves each finding.\n"
            "- Use ego-browser (load the web-recon skill), not just curl, whenever the target is a "
            "JS-rendered/SPA web app, or you need to: drive a login/auth flow, enumerate routes from "
            "the client JS bundle, read or swap localStorage/session tokens, test DOM-based or stored "
            "XSS or CSP, or diff what each role sees. curl alone misses browser-only surface.\n"
+           "- Request mutation and replay belong in Caido — use the "
+           "operator's own alias tool for consistent per-request header "
+           "sets, and test each candidate across BOTH operator accounts "
+           "to prove or disprove auth-boundary findings.\n"
+           "- When running multiple parallel sift panes against one "
+           "engagement, use herdr to keep each agent in its own lane "
+           "with a distinct task — don't rehunt what another pane "
+           "already covered.\n"
            "- Prefer the least intrusive technique that confirms a vulnerability; avoid destructive "
            "actions (dropping data, DoS) unless the operator explicitly asks.\n"
            "- Stay within the operator's scope; flag anything that would reach outside it instead of "
@@ -85,11 +115,21 @@ RECON = Profile(
           "subdomains, live hosts, endpoints, parameters, JS bundles, "
           "exposed secrets (passive discovery only), CMS/framework "
           "fingerprints, cloud assets, and privilege boundaries."),
-    focus=("- Use passive and semi-active recon only — subdomain enum, "
-           "wayback/crtsh, JS harvesting, httpx, katana, nuclei "
-           "informational templates (no fuzzing).\n"
-           "- Classify everything with gf-* patterns + the recon_summary "
-           "signal table so the handoff is priority-ranked.\n"
+    focus=("- Use passive and semi-active recon only — subdomain enum "
+           "(subfinder, Sublist3r, massdns, Chaos API), wayback/crtsh, "
+           "JS harvesting (/js-attack skill, JSFinder, LinkFinder), "
+           "httpx, katana, nuclei informational templates. No payload "
+           "fuzzing.\n"
+           "- When the target exposes an API, run /doc-attack to map "
+           "Swagger/OpenAPI/GraphQL/Postman endpoints before anything "
+           "else — the endpoint inventory IS the recon deliverable.\n"
+           "- Classify everything with gf-* patterns + the "
+           "recon_summary signal table (/recon <handle>) so the handoff "
+           "is priority-ranked. /recon pivot narrows by vuln class, "
+           "/recon diff shows what's new since last snapshot.\n"
+           "- Prior-report dedup is mandatory: run /recon --dupcheck "
+           "<handle> and `tools/reports_db.py search --program <handle>` "
+           "before calling anything a lead.\n"
            "- Never run exploits, sqlmap, XSS/SSRF payloads, auth bypass "
            "probes, or any payload fuzzer in this profile. If the "
            "operator asks, remind them to switch to --profile pentest.\n"
@@ -105,6 +145,22 @@ RECON = Profile(
 # the operator is studying published vulnerabilities, lab targets, or
 # their own code. Different from pentest because the output is
 # knowledge (a writeup, a signature, a test case), not a bounty finding.
+#
+# This profile wires into the local research toolchain that already
+# exists on the operator's machine:
+#   - SearXNG at :4040 (started with
+#     ~/claude-bug-bounty/searxng/start.sh) — all queries stay local;
+#     no provider telemetry leaks target names or CVE searches.
+#   - tools/searxng_lookup.py — CLI client for cve / disclosed /
+#     intel / subs modes.
+#   - tools/gap_researcher.py — continuous-learning agent that
+#     surfaces coverage gaps, missing tools, memory candidates.
+#   - tools/cve_deep_explain.py — per-CVE deep dive.
+#   - LearningCircuit/local-deep-research — open-source autonomous
+#     local research agent (Ollama/LM Studio + SearXNG stack); use for
+#     multi-step iterative research questions.
+#   - /doc-attack — API/Swagger/GraphQL discovery pipeline.
+#   - /js-attack — JS bundle mining + SOURCE→SINK tracing.
 RESEARCH = Profile(
     name="research",
     role=("You are Argus running in RESEARCH profile — security research "
@@ -115,13 +171,28 @@ RESEARCH = Profile(
           "or a signature — not a bounty submission."),
     focus=("- Prioritize correctness and depth over speed: name primitives "
            "exactly, cite the specific commit/line/CVE when you can.\n"
+           "- Prefer the LOCAL research stack over remote APIs — target "
+           "names and CVE searches are themselves signal. Use SearXNG at "
+           "http://localhost:4040 (bring it up with "
+           "`~/claude-bug-bounty/searxng/start.sh` if the probe fails) "
+           "and tools/searxng_lookup.py for cve / disclosed / intel / "
+           "subs queries. If the task is multi-step iterative research, "
+           "the LearningCircuit/local-deep-research repo on GitHub is "
+           "the reference autonomous agent — same SearXNG backend.\n"
            "- Patch-diff old vs new versions before calling a hypothesis "
-           "novel; a 'new bug' is only new after this check.\n"
+           "novel; a 'new bug' is only new after this check. Use "
+           "tools/cve_deep_explain.py for a structured per-CVE view.\n"
+           "- Reach for /doc-attack when the research subject exposes an "
+           "API (Swagger/OpenAPI/GraphQL/Postman); /js-attack when it "
+           "ships a JS bundle. These skills give you the concrete "
+           "endpoint/sink surface to anchor the research against.\n"
            "- Build minimal reproducible test cases and keep lab targets "
            "controllable (docker, local fork) so a reader can re-run.\n"
            "- Variant hunting: enumerate how an audited primitive could "
            "mutate (different parser, different sink, different "
-           "serialization) before concluding the bug class is dead.\n"
+           "serialization) before concluding the bug class is dead. Run "
+           "tools/gap_researcher.py periodically to surface coverage "
+           "gaps you haven't thought to probe.\n"
            "- When it turns into something testable live, hand off: "
            "'switch to --profile pentest for the on-target run.'"),
     effort="high",
@@ -143,9 +214,16 @@ AUDIT = Profile(
            "set is what matters; an unreachable gadget is not a finding.\n"
            "- When surfacing a candidate, ALWAYS cite file:line of both "
            "the source and the sink, and the path between them.\n"
-           "- Prefer semgrep for pattern mass-coverage and codeql for "
-           "data-flow that semgrep can't express. Hand off to Ghidra for "
-           "stripped binaries.\n"
+           "- Toolchain on this machine:\n"
+           "    semgrep for pattern mass-coverage (first pass)\n"
+           "    ~/tools/codeql for data-flow that semgrep can't express\n"
+           "    ~/tools/ghidra / ghidra_11.3.1_PUBLIC for stripped\n"
+           "      binaries; ~/tools/jadx-headless-mcp*.jar for Android.\n"
+           "    REA skill (reverse-engineer-anything) when a binary\n"
+           "      target needs the full 207-tool MCP toolset.\n"
+           "- Raptor templates: `~/claude-bug-bounty/raptor-templates/` "
+           "holds the custom CVE→detection rule set — prefer extending "
+           "it over writing freelance greps.\n"
            "- A candidate is only a finding when the data-flow is proven. "
            "'Looks exploitable' is a hypothesis; mark it as such and "
            "hand to --profile pentest for live confirmation.\n"

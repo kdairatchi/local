@@ -150,10 +150,13 @@ def _resolve_cli_runner(phase: str, handle: str) -> list[str] | None:
     (argv[0]=label, argv[1]=path, argv[2:]=args). First present
     runner wins.
     """
+    from argus.paths import runs_root
     tdir = _targets_root() / handle
     bb = _bb_tools()
     recon_dir = tdir / "recon"
-    findings = tdir / "findings"
+    # Sift-owned writable root. bbcli's targets/<h>/findings stays
+    # untouched by sift; all our -o paths land under ~/.argus/runs/<h>/.
+    findings = runs_root(handle)
     live_hosts = recon_dir / "live-hosts.txt"
     urls = recon_dir / "urls.txt"
     urls_params = recon_dir / "urls-params.txt"
@@ -173,11 +176,22 @@ def _resolve_cli_runner(phase: str, handle: str) -> list[str] | None:
                      "--silent"]
 
     # -- mobile-app: jsattack mobile with apks.txt --------------------
+    # apks.txt is materialized into sift-owned runs/, from SCOPE.md.
+    # bbcli's targets/<h>/apks.txt is still honored if it already
+    # exists (a bbcli-side convention), but sift does not create it.
     if phase == "mobile-app":
         jsa = _bin("jsattack", local_bin / "jsattack")
-        apks = tdir / "apks.txt"
-        if jsa and apks.is_file():
-            return ["jsattack", jsa, "mobile", "-f", str(apks)]
+        if not jsa:
+            return None
+        apks_bbcli = tdir / "apks.txt"
+        apks_sift = findings / "apks.txt"
+        if apks_sift.is_file():
+            return ["jsattack", jsa, "mobile", "-f", str(apks_sift)]
+        if apks_bbcli.is_file():
+            return ["jsattack", jsa, "mobile", "-f", str(apks_bbcli)]
+        # Fall through: SCOPE.md materialization happens in /target
+        # lock when it extracts mobile assets; without one, this
+        # phase has nothing to scan.
 
     # -- xss: rscan (passive by default — user's primary) -------------
     if phase == "xss":
@@ -290,7 +304,8 @@ def _resolve_cli_runner(phase: str, handle: str) -> list[str] | None:
     if phase == "http-fuzz":
         chain_ffuf = bb / "ffuf_chain.sh"
         if chain_ffuf.is_file():
-            return ["ffuf_chain.sh", str(chain_ffuf), handle]
+            return ["ffuf_chain.sh", str(chain_ffuf), handle,
+                     str(findings / "ffuf")]
 
     # -- code-audit: semgrep against local source (if cloned) --------
     if phase == "code-audit":
@@ -486,11 +501,12 @@ def _batched_nuclei_phases(phases: list[str], handle: str) -> list[str]:
 
 def _nuclei_batched_argv(synthetic: str, handle: str) -> list[str]:
     """Build the argv for a `nuclei:tag1+tag2+…` synthetic phase."""
+    from argus.paths import runs_root
     tdir = _targets_root() / handle
     nuclei = _bin("nuclei", Path.home() / "go" / "bin" / "nuclei") \
                  or "nuclei"
     live = tdir / "recon" / "live-hosts.txt"
-    findings = tdir / "findings"
+    findings = runs_root(handle)
     tag_phase = synthetic.split(":", 1)[1].split("+")
     tags: list[str] = []
     include_severity = False

@@ -19,10 +19,15 @@ from argus import findings_reader as fr
 @pytest.fixture
 def tree(tmp_path: Path,
           monkeypatch: pytest.MonkeyPatch) -> Path:
-    root = tmp_path / "targets"
-    (root / "h" / "findings").mkdir(parents=True)
-    monkeypatch.setattr(fr, "TARGETS_ROOT", root)
-    return root / "h" / "findings"
+    """Point BOTH the sift-owned root and the bbcli-owned root at
+    tmp_path, then return the sift-owned handle dir (where /run's
+    tools write)."""
+    sift = tmp_path / "sift-runs"
+    bbcli = tmp_path / "bbcli-targets"
+    (sift / "h").mkdir(parents=True)
+    monkeypatch.setattr(fr, "SIFT_RUNS_ROOT", sift)
+    monkeypatch.setattr(fr, "TARGETS_ROOT", bbcli)
+    return sift / "h"
 
 
 def test_empty_tree_returns_empty_report(tree: Path) -> None:
@@ -35,9 +40,12 @@ def test_empty_tree_returns_empty_report(tree: Path) -> None:
 def test_absent_target_returns_empty(tmp_path: Path,
                                        monkeypatch: pytest.MonkeyPatch,
                                        ) -> None:
-    root = tmp_path / "targets"
-    root.mkdir()
-    monkeypatch.setattr(fr, "TARGETS_ROOT", root)
+    sift = tmp_path / "sift-runs"
+    bbcli = tmp_path / "bbcli-targets"
+    sift.mkdir()
+    bbcli.mkdir()
+    monkeypatch.setattr(fr, "SIFT_RUNS_ROOT", sift)
+    monkeypatch.setattr(fr, "TARGETS_ROOT", bbcli)
     rep = fr.read("nope")
     assert rep.is_empty
 
@@ -214,6 +222,32 @@ def test_severity_order_known_values() -> None:
 
 def test_severity_order_unknown_sorts_last() -> None:
     assert fr.severity_order("bananas") == fr.severity_order("unknown")
+
+
+def test_reads_from_both_sift_and_bbcli_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """sift-owned ~/.argus/runs/<h>/ AND bbcli-owned
+    targets/<h>/findings/ both contribute to the report — sift
+    doesn't WRITE to bbcli's dir but STILL READS from it."""
+    sift = tmp_path / "sift-runs"
+    bbcli = tmp_path / "bbcli-targets"
+    (sift / "h").mkdir(parents=True)
+    (bbcli / "h" / "findings").mkdir(parents=True)
+    monkeypatch.setattr(fr, "SIFT_RUNS_ROOT", sift)
+    monkeypatch.setattr(fr, "TARGETS_ROOT", bbcli)
+
+    (sift / "h" / "nuclei-sift.jsonl").write_text(json.dumps({
+        "info": {"severity": "high", "name": "sift-side"},
+        "matched-at": "https://sift.ex"}) + "\n")
+    (bbcli / "h" / "findings" / "nuclei-bbcli.jsonl").write_text(json.dumps({
+        "info": {"severity": "medium", "name": "bbcli-side"},
+        "matched-at": "https://bbcli.ex"}) + "\n")
+
+    rep = fr.read("h")
+    assert rep.total == 2
+    names = {f.name for f in rep.buckets[0].findings}
+    assert names == {"sift-side", "bbcli-side"}
 
 
 def test_corrupt_json_is_tolerated(tree: Path) -> None:

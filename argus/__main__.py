@@ -1150,19 +1150,22 @@ def _target_lock(handle: str, console: Console) -> None:
                    f"source: {src.name if src else '?'}[/]")
 
     # Bootstrap apks.txt from mobile asset blocks — closes the
-    # "mobile-app phase has no apks.txt bootstrap" gap. We pull
-    # GOOGLE_PLAY_APP_ID / APPLE_STORE / OTHER_APK heading sections
-    # out of SCOPE.md and write them one-per-line.
+    # "mobile-app phase has no apks.txt bootstrap" gap. Writes under
+    # sift's own runs dir (~/.argus/runs/<h>/), NOT bbcli's
+    # targets/<h>/. We pull GOOGLE_PLAY_APP_ID / APPLE_STORE /
+    # OTHER_APK heading sections out of SCOPE.md and write them
+    # one-per-line.
     mobile_assets = scope_gate.extract_mobile_assets(handle)
     if mobile_assets:
-        apks_path = tdir / "apks.txt"
+        from argus import paths as sift_paths
+        apks_path = sift_paths.runs_root(handle) / "apks.txt"
         if not apks_path.exists() or not apks_path.read_text().strip():
             apks_path.write_text("\n".join(mobile_assets) + "\n")
             console.print(f"  [ok]apks.txt[/] [muted]→ {apks_path} "
                            f"({len(mobile_assets)} mobile asset(s) "
                            "seeded — unblocks mobile-app phase)[/]")
         else:
-            console.print(f"  [muted]apks.txt exists · "
+            console.print(f"  [muted]apks.txt exists at {apks_path} · "
                            f"{len(mobile_assets)} mobile asset(s) in "
                            "scope (not overwriting)[/]")
 
@@ -3142,12 +3145,14 @@ def _handle_run(arg: str, console: Console) -> None:
         return
 
     # Log directory for this /run — one file per step, timestamped so
-    # re-runs don't clobber each other. Closes gap nit #10
-    # (/run output not captured).
+    # re-runs don't clobber each other. Lives under sift's own runs
+    # root (~/.argus/runs/<h>/logs/<ts>/), NOT under bbcli's
+    # targets/<h>/ — sift keeps its captured output out of the
+    # shared workspace.
     run_ts = time.strftime("%Y%m%d-%H%M%S")
-    log_root = tdir / "findings" / "run-logs" / run_ts
     try:
-        log_root.mkdir(parents=True, exist_ok=True)
+        from argus import paths as sift_paths
+        log_root = sift_paths.logs_root(handle, run_ts)
     except OSError:
         log_root = None  # best-effort; non-capturing exec still works
 

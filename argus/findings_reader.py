@@ -1,4 +1,8 @@
-"""Read findings/ outputs that /run's tools wrote.
+"""Read tool outputs that /run wrote.
+
+Reads from BOTH locations, oldest to newest convention:
+  ~/.argus/runs/<handle>/            — sift-dispatched tool outputs
+  ~/claude-bug-bounty/targets/<h>/findings/  — bbcli-dispatched tool outputs
 
 Each tool writes a different format:
   nuclei.jsonl         → JSONL rows with .info.severity, .info.name
@@ -13,9 +17,9 @@ Each tool writes a different format:
   <jsattack output>    → jsattack intel export JSON
 
 This module parses each shape into a common `FindingRow` list so
-/findings and /report draft can render them uniformly.
+/results and /report draft can render them uniformly.
 
-Pure reader — never touches the network.
+Pure reader — never touches the network, never writes.
 """
 
 from __future__ import annotations
@@ -26,7 +30,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 
+# Preserved so downstream tests / callers can monkey-patch it as
+# the read-only bbcli location, but the authoritative sift root
+# now lives under ~/.argus/runs/.
 TARGETS_ROOT = Path.home() / "claude-bug-bounty" / "targets"
+SIFT_RUNS_ROOT = Path.home() / ".argus" / "runs"
 
 
 @dataclass(frozen=True)
@@ -218,10 +226,18 @@ def _parse_semgrep_json(path: Path) -> list[FindingRow]:
 
 
 def read(handle: str) -> FindingsReport:
-    """Walk targets/<handle>/findings/ and return a FindingsReport."""
-    findings_root = TARGETS_ROOT / handle / "findings"
-    rep = FindingsReport(handle=handle, findings_root=findings_root)
-    if not findings_root.is_dir():
+    """Walk both sift-owned and bbcli-owned output roots for `handle`.
+
+    Primary root (sift-owned, where /run writes):
+        ~/.argus/runs/<handle>/
+    Secondary root (bbcli-owned, read-only to us):
+        ~/claude-bug-bounty/targets/<handle>/findings/
+    """
+    sift_root = SIFT_RUNS_ROOT / handle
+    bbcli_root = TARGETS_ROOT / handle / "findings"
+    rep = FindingsReport(handle=handle, findings_root=sift_root)
+    roots = [r for r in (sift_root, bbcli_root) if r.is_dir()]
+    if not roots:
         return rep
 
     buckets: dict[str, ToolBucket] = {}
@@ -230,47 +246,48 @@ def read(handle: str) -> FindingsReport:
             buckets[tool] = ToolBucket(tool=tool)
         return buckets[tool]
 
-    # nuclei: any .jsonl file at the root
-    for path in sorted(findings_root.glob("nuclei*.jsonl")):
-        bucket = _b("nuclei")
-        bucket.files_scanned += 1
-        bucket.findings.extend(_parse_nuclei_jsonl(path))
-
-    # dalfox
-    for path in sorted(findings_root.glob("dalfox*.json")):
-        bucket = _b("dalfox")
-        bucket.files_scanned += 1
-        bucket.findings.extend(_parse_dalfox_json(path))
-
-    # ffuf (under ffuf/ subdir)
-    ffuf_dir = findings_root / "ffuf"
-    if ffuf_dir.is_dir():
-        for path in sorted(ffuf_dir.glob("*.json")):
-            bucket = _b("ffuf")
+    for root in roots:
+        # nuclei: any .jsonl file at the root
+        for path in sorted(root.glob("nuclei*.jsonl")):
+            bucket = _b("nuclei")
             bucket.files_scanned += 1
-            bucket.findings.extend(_parse_ffuf_json(path))
+            bucket.findings.extend(_parse_nuclei_jsonl(path))
 
-    # sqlmap (under sqlmap/<target>/log)
-    sqlmap_dir = findings_root / "sqlmap"
-    if sqlmap_dir.is_dir():
-        for log in sqlmap_dir.rglob("log"):
-            bucket = _b("sqlmap")
+        # dalfox
+        for path in sorted(root.glob("dalfox*.json")):
+            bucket = _b("dalfox")
             bucket.files_scanned += 1
-            bucket.findings.extend(_parse_sqlmap_log(log))
+            bucket.findings.extend(_parse_dalfox_json(path))
 
-    # commix (under commix/)
-    commix_dir = findings_root / "commix"
-    if commix_dir.is_dir():
-        for log in commix_dir.rglob("*.txt"):
-            bucket = _b("commix")
+        # ffuf (under ffuf/ subdir)
+        ffuf_dir = root / "ffuf"
+        if ffuf_dir.is_dir():
+            for path in sorted(ffuf_dir.glob("*.json")):
+                bucket = _b("ffuf")
+                bucket.files_scanned += 1
+                bucket.findings.extend(_parse_ffuf_json(path))
+
+        # sqlmap (under sqlmap/<target>/log)
+        sqlmap_dir = root / "sqlmap"
+        if sqlmap_dir.is_dir():
+            for log in sqlmap_dir.rglob("log"):
+                bucket = _b("sqlmap")
+                bucket.files_scanned += 1
+                bucket.findings.extend(_parse_sqlmap_log(log))
+
+        # commix (under commix/)
+        commix_dir = root / "commix"
+        if commix_dir.is_dir():
+            for log in commix_dir.rglob("*.txt"):
+                bucket = _b("commix")
+                bucket.files_scanned += 1
+                bucket.findings.extend(_parse_commix_log(log))
+
+        # semgrep
+        for path in sorted(root.glob("semgrep*.json")):
+            bucket = _b("semgrep")
             bucket.files_scanned += 1
-            bucket.findings.extend(_parse_commix_log(log))
-
-    # semgrep
-    for path in sorted(findings_root.glob("semgrep*.json")):
-        bucket = _b("semgrep")
-        bucket.files_scanned += 1
-        bucket.findings.extend(_parse_semgrep_json(path))
+            bucket.findings.extend(_parse_semgrep_json(path))
 
     rep.buckets = sorted(buckets.values(), key=lambda b: b.tool)
     rep.total = sum(len(b.findings) for b in rep.buckets)

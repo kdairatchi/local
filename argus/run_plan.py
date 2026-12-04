@@ -316,6 +316,66 @@ def _resolve_cli_runner(phase: str, handle: str) -> list[str] | None:
             return ["semgrep", semgrep, "--config=auto",
                      "--json", "-o", str(out), str(src)]
 
+    # -- source-audit: kdairatchi's source_bounty_picker ---------------
+    # Reads programs_db to score the target as a source-available
+    # bounty and emit an attack plan. Pure read on sift side.
+    if phase == "source-audit":
+        picker = bb / "source_bounty_picker.py"
+        if picker.is_file():
+            return ["source_bounty_picker.py",
+                     str(picker), "pick", "--handle", handle]
+
+    # ---------------------- binary surface ----------------------------
+    # The binary phases dispatch to kdairatchi's own rea-studio and
+    # hunt_binary.py. Inputs come from an artifacts list at
+    # targets/<h>/binaries.txt OR ~/.argus/runs/<h>/binaries.txt
+    # (one path per line). Each runner is scoped to "run once with
+    # whatever's on the list"; sift doesn't iterate here — rea-studio
+    # ingests multiple paths per invocation.
+    rea_studio = _bin("rea-studio", local_bin / "rea-studio")
+    hunt_bin = bb / "hunt_binary.py"
+    gw2 = bb / "gw2-arsenal"
+    bins_sift = findings / "binaries.txt"
+    bins_bbcli = tdir / "binaries.txt"
+    binaries_list = (bins_sift if bins_sift.is_file()
+                      else bins_bbcli if bins_bbcli.is_file() else None)
+
+    if phase == "binary-ingest" and rea_studio:
+        if binaries_list:
+            return ["rea-studio", rea_studio, "ingest",
+                     "--from-list", str(binaries_list)]
+
+    if phase == "binary-analyze" and rea_studio:
+        # Analyze by artifact handle = this target's handle (rea-studio
+        # uses its own content-addressed id, but it also accepts a
+        # project name). Operator points rea-studio at the project
+        # that matches this bounty handle.
+        return ["rea-studio", rea_studio, "analyze",
+                 "--project", handle]
+
+    if phase == "binary-fuzz":
+        if rea_studio and binaries_list:
+            return ["rea-studio", rea_studio, "fuzz",
+                     "--project", handle, "--from-list",
+                     str(binaries_list)]
+        if hunt_bin.is_file() and binaries_list:
+            # hunt_binary.py takes one path at a time. Dispatch the
+            # list-wrapping shell loop via bash.
+            return ["hunt_binary.py", str(hunt_bin),
+                     "--batch", str(binaries_list),
+                     "--output", str(findings / "hunt_binary.json")]
+
+    if phase == "binary-full" and rea_studio:
+        if binaries_list:
+            return ["rea-studio", rea_studio, "full-audit",
+                     "--project", handle, "--from-list",
+                     str(binaries_list)]
+
+    if phase == "game-arsenal" and gw2.is_file():
+        return ["gw2-arsenal", str(gw2), "run",
+                 "--target", handle,
+                 "--output", str(findings / "gw2-arsenal.json")]
+
     # -- doc-attack: /doc-attack skill is sift-side only; no cli ----
     # -- payload-gen: generators, nothing to RUN without a target ---
     # -- chain-build / retest / dedupe-check / report-draft: internal

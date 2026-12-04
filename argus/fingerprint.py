@@ -48,10 +48,14 @@ class FingerprintResult:
     signals: list[TechSignal] = field(default_factory=list)
     suggestions: list[CampaignSuggestion] = field(default_factory=list)
     sources_present: dict[str, bool] = field(default_factory=dict)
+    surfaces: tuple[str, ...] = ()
 
     @property
     def is_empty(self) -> bool:
-        return not self.signals
+        # Empty means "nothing to act on from recon". Surface
+        # defaults to ("web",) when no SCOPE.md is present, so a
+        # bare surface list doesn't count as content.
+        return not self.signals and not self.suggestions
 
 
 # -- tech → campaign table ---------------------------------------------
@@ -149,6 +153,48 @@ _CAMPAIGNS: tuple[tuple[re.Pattern[str], CampaignSuggestion], ...] = (
 )
 
 
+def detect_surfaces(handle: str) -> tuple[str, ...]:
+    """Detect which surfaces this target exposes, from SCOPE.md.
+
+    Returns a tuple of surface names: web, source, binary, mobile.
+    Order matches catalog order; always includes "web" if any HTTP
+    asset is present so the default web pipeline still fires for
+    mixed scopes.
+    """
+    from argus.surfaces import Surface
+    tdir = TARGETS_ROOT / handle
+    scope_md = tdir / "SCOPE.md"
+    if not scope_md.is_file():
+        return (Surface.WEB.value,)
+    text = scope_md.read_text()
+    found: list[str] = []
+    # Web: any http(s) URL, *. wildcard, or `com|net|org|io` TLD
+    # in an in-scope block.
+    if re.search(r"https?://|\*\.|\.com\b|\.net\b|\.org\b|\.io\b",
+                   text):
+        found.append(Surface.WEB.value)
+    # Source: github.com / gitlab.com / SOURCE_CODE heading
+    if re.search(r"(github\.com|gitlab\.com|bitbucket\.org|SOURCE_CODE)",
+                   text, re.I):
+        found.append(Surface.SOURCE.value)
+    # Binary: desktop / exe / dmg / app / installer / firmware /
+    # BINARY type. The .app pattern needs to guard against mobile
+    # reverse-DNS package names (com.example.app) — require start-of-
+    # path or whitespace before, not another dot.
+    if re.search(r"((?:^|[\s/])[\w\-]+\.(exe|dmg|pkg|msi|app|deb|rpm|appimage)\b|"
+                   r"desktop\s+(app|client|installer)|firmware|ota|"
+                   r"EXECUTABLE|BINARY)", text, re.I | re.MULTILINE):
+        found.append(Surface.BINARY.value)
+    # Mobile: Play / App Store / APK / android/ios identifiers.
+    if re.search(r"(\.apk\b|\.ipa\b|GOOGLE_PLAY|APPLE_STORE|OTHER_APK|"
+                   r"android\.|play\.google|apps\.apple\.com)",
+                   text, re.I):
+        found.append(Surface.MOBILE.value)
+    if not found:
+        return (Surface.WEB.value,)
+    return tuple(found)
+
+
 def _collect_evidence(handle: str) -> tuple[str, list[TechSignal],
                                               dict[str, bool]]:
     """Read recon outputs and build a single evidence blob + signal
@@ -209,7 +255,30 @@ def fingerprint(handle: str) -> FingerprintResult:
     recon_chain.sh has already written. Purely a reader — never
     makes network requests. Exec runners are what fire tools."""
     blob, raw_signals, presence = _collect_evidence(handle)
-    r = FingerprintResult(handle=handle, sources_present=presence)
+    surfaces = detect_surfaces(handle)
+    r = FingerprintResult(handle=handle, sources_present=presence,
+                            surfaces=surfaces)
+
+    # Surface-driven campaign suggestions — fire BEFORE tech-based
+    # ones so a source-only / binary-only scope still gets a plan
+    # even when recon_chain.sh hasn't run.
+    if "source" in surfaces:
+        r.suggestions.append(CampaignSuggestion(
+            trigger="Source available",
+            phases=("source-audit", "code-audit", "secret-mining"),
+            rationale="Scope lists GitHub/GitLab or SOURCE_CODE — grep "
+                       "the anti-pattern before probing, read auth, hunt "
+                       "secrets.",
+            severity_floor="medium"))
+    if "binary" in surfaces:
+        r.suggestions.append(CampaignSuggestion(
+            trigger="Binary artifact",
+            phases=("binary-ingest", "binary-analyze", "binary-fuzz"),
+            rationale="Shipped executable in scope — rea-studio ingests, "
+                       "analyzes mitigations, fuzzes for crashes before "
+                       "any web surface is touched.",
+            severity_floor="high"))
+
     if not blob:
         return r
 

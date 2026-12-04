@@ -284,6 +284,57 @@ PHASES: tuple[Phase, ...] = (
         produces_findings=False,
         related_commands=("/report", "/auto report"),
     ),
+    # ------------------------------ binary -------------------------------
+    # Binary phases dispatch to kdairatchi's own rea-studio,
+    # hunt_binary.py, and gw2-arsenal. They produce findings against
+    # shipped executables (.exe / .app / ELF / APK / firmware).
+    Phase(
+        name="binary-ingest",
+        category="audit",
+        summary="rea-studio ingest — fingerprint a shipped binary, "
+                "store it content-addressed. First step before "
+                "binary-analyze / binary-fuzz.",
+        produces_findings=False,
+        related_commands=("rea-studio ingest",),
+    ),
+    Phase(
+        name="binary-analyze",
+        category="audit",
+        summary="rea-studio analyze — static analysis against an "
+                "ingested artifact: mitigations, function diff, "
+                "crash-prone surface.",
+        produces_findings=True,
+        vuln_classes=("rce", "lpe", "memory-corruption"),
+        related_commands=("rea-studio analyze", "rea-studio analysis"),
+    ),
+    Phase(
+        name="binary-fuzz",
+        category="exploit",
+        summary="rea-studio fuzz / hunt_binary.py — run fuzzers against "
+                "ingested artifacts, triage crashes into clusters.",
+        produces_findings=True,
+        vuln_classes=("rce", "memory-corruption", "dos"),
+        related_commands=("rea-studio fuzz", "hunt_binary.py"),
+    ),
+    Phase(
+        name="binary-full",
+        category="exploit",
+        summary="rea-studio full-audit — ingest → bench → intel → "
+                "fuzz harness → report, all for one target.",
+        produces_findings=True,
+        vuln_classes=("rce", "lpe", "memory-corruption"),
+        related_commands=("rea-studio full-audit",),
+    ),
+    Phase(
+        name="game-arsenal",
+        category="exploit",
+        summary="gw2-arsenal — kdairatchi's game-client offensive "
+                "arsenal (binary-side). For game-target scopes where "
+                "the owned-copy research track applies.",
+        produces_findings=True,
+        vuln_classes=("rce", "cheat", "memory-corruption"),
+        related_commands=("gw2-arsenal",),
+    ),
 )
 
 # Category display order — matches the natural hunt flow.

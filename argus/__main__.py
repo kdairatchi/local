@@ -3443,8 +3443,11 @@ def _handle_fingerprint(arg: str, console: Console) -> None:
         f"[{'ok' if present else 'muted'}]{name}[/]"
         for name, present in r.sources_present.items()
     )
+    surface_pills = " ".join(f"[accent]{s}[/]" for s in r.surfaces) \
+                        or "[muted]web[/]"
     console.print(Padding(Panel(
-        f"[accent]/fingerprint {handle}[/] · {sources_line}",
+        f"[accent]/fingerprint {handle}[/] · surfaces: "
+        f"{surface_pills}\n{sources_line}",
         border_style="muted", padding=(0, 1), expand=False,
     ), (0, 0, 0, 2)))
 

@@ -48,7 +48,7 @@ COMMANDS = {
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
     "digest": "cross-target digest: /digest [--limit N]  — one table over every recently active handle (score, payout/hr, worked/dead/try-next)",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
-    "recon": "summarize a target's recon/ folder: /recon <handle>  — classifier hits sort to the top, with per-file line + size",
+    "recon": "summarize a target's recon/ folder: /recon <handle> [--dupcheck]  — classifier hits sort to the top; --dupcheck flags classes that already have reports",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
     "workflow": "run a workflow file: /workflow <path> [--continue-on-error]  — one step per line (bbcli/rscan/retro/report)",
     "mcp": "check the MCP stdio server: /mcp status  — spawns `argus --mcp`, round-trips initialize + tools/list",
@@ -1664,12 +1664,16 @@ def _handle_cvss(arg: str, console: Console) -> None:
 
 
 def _handle_recon(arg: str, console: Console) -> None:
-    """/recon <handle>  — summarize a target's recon/ folder.
+    """/recon <handle> [--dupcheck]  — summarize a target's recon/ folder.
 
     Reads ~/claude-bug-bounty/targets/<handle>/recon/, classifies each
     file by name + size, and prints a table sorted so the priority-0
     classifier hits (gf-rce, gf-xss, reflections, cdc-hits) surface
     at the top. Pure read-only — never mutates a file.
+
+    With --dupcheck: cross-references priority-0 gf-* hits against
+    ~/claude-bug-bounty/tools/reports_db.py so you never spend time
+    on a vuln class that already has a public report on this program.
     """
     import shlex
     from argus import recon_summary
@@ -1680,9 +1684,10 @@ def _handle_recon(arg: str, console: Console) -> None:
         console.print(f"  [err]Bad args: {e}[/]")
         return
     if not tokens:
-        console.print("  [err]Usage: /recon <handle>[/]")
+        console.print("  [err]Usage: /recon <handle> [--dupcheck][/]")
         return
     handle = tokens[0].strip().lower()
+    dup_mode = "--dupcheck" in tokens[1:]
 
     s = recon_summary.summarize(handle)
     if s.missing:
@@ -1727,6 +1732,32 @@ def _handle_recon(arg: str, console: Console) -> None:
             console.print(f"    [muted]…and {len(hot) - 5} more[/]")
     console.print(f"  [muted]Total: {len(s.files)} files · "
                    f"{_human(s.total_bytes)} · {s.recon_dir}[/]")
+
+    if dup_mode:
+        dups = recon_summary.dupcheck(s)
+        if not dups:
+            console.print(f"  [ok]Dup check: clean[/] "
+                          "[muted]— no priority-0 classifier class "
+                          "overlaps with prior reports on this program.[/]")
+            return
+        console.print(f"  [err]Dup check: {len(dups)} overlap(s) with "
+                       "prior reports:[/]")
+        for d in dups:
+            console.print(f"    [err]{d.file}[/] [muted]({d.vuln_class}) "
+                          f"— {d.hits_in_file} live hits · "
+                          f"{len(d.priors)} prior report(s):[/]")
+            for pr in d.priors[:3]:
+                title = (pr.get("title") or "")[:90]
+                url = pr.get("url") or ""
+                upvotes = pr.get("upvotes")
+                tail = f" [{upvotes} up]" if upvotes else ""
+                console.print(f"      [muted]·[/] [accent]{url}[/] "
+                              f"[muted]— {title}{tail}[/]")
+            if len(d.priors) > 3:
+                console.print(f"      [muted]…and {len(d.priors) - 3} "
+                              "more[/]")
+        console.print("  [muted]User rule: don't re-hunt a class with a "
+                       "public report — pivot to an unreported class.[/]")
 
 
 def _handle_csv(arg: str, console: Console) -> None:

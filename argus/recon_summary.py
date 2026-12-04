@@ -14,11 +14,29 @@ Pure read-only — never touches the files.
 
 from __future__ import annotations
 
+import json
+import os
+import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
 
 TARGETS_ROOT = Path.home() / "claude-bug-bounty" / "targets"
+# Same tool the pre-hunt gate uses — stay compatible so dup checks line up
+# with what the gate shows at session start.
+REPORTS_DB_TOOL = Path.home() / "claude-bug-bounty" / "tools" / "reports_db.py"
+
+# Map a classifier filename → the vuln_class the reports DB uses.
+# Extend when adding new gf-* patterns to _PATTERNS below.
+_CLASSIFIER_TO_VC: dict[str, str] = {
+    "gf-rce.txt":      "rce",
+    "gf-xss.txt":      "xss",
+    "gf-ssrf.txt":     "ssrf",
+    "gf-sqli.txt":     "sqli",
+    "gf-lfi.txt":      "lfi",
+    "gf-idor.txt":     "idor",
+    "gf-redirect.txt": "open-redirect",
+}
 
 
 # Known filename patterns → (category, priority). Priority 0 is "look
@@ -123,6 +141,70 @@ def _count_lines(path: Path) -> int:
             return f.read().count(b"\n")
     except OSError:
         return 0
+
+
+@dataclass
+class DupHit:
+    """One past-report collision — a classifier hit on this target with
+    a vuln class that has already been reported here. User's rule is:
+    'before testing a vuln class again, check whether there's already a
+    report to avoid wasting time on dupes.'"""
+    file: str                  # "gf-xss.txt"
+    vuln_class: str            # "xss"
+    priors: list[dict]         # raw report rows from reports_db
+    hits_in_file: int          # live lines in the classifier file
+
+
+def _query_reports_db(handle: str, timeout_s: float = 15.0) -> list[dict]:
+    """Return [{id, title, url, vuln_class, upvotes, ...}] or []."""
+    if not REPORTS_DB_TOOL.exists():
+        return []
+    try:
+        proc = subprocess.run(
+            ["python3", str(REPORTS_DB_TOOL), "search",
+             "--program", handle, "--limit", "100"],
+            capture_output=True, text=True, timeout=timeout_s,
+            cwd=str(REPORTS_DB_TOOL.parent),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = proc.stdout.strip()
+    if not out or out == "[]":
+        return []
+    try:
+        data = json.loads(out)
+    except json.JSONDecodeError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def dupcheck(summary: ReconSummary) -> list[DupHit]:
+    """For each priority-0 classifier file with hits, check whether the
+    reports DB has a past finding of that vuln_class on this target.
+
+    Returns a list of DupHit — empty means no collisions, the operator
+    can hunt those classes cleanly.
+    """
+    priors = _query_reports_db(summary.handle)
+    if not priors:
+        return []
+    # Group priors by normalized vuln_class so we can look up fast.
+    by_vc: dict[str, list[dict]] = {}
+    for r in priors:
+        vc = (r.get("vuln_class") or "").strip().lower()
+        if vc:
+            by_vc.setdefault(vc, []).append(r)
+    hits: list[DupHit] = []
+    for f in summary.files:
+        if f.priority != 0 or f.lines <= 0:
+            continue
+        vc = _CLASSIFIER_TO_VC.get(f.name)
+        if not vc:
+            continue
+        if vc in by_vc:
+            hits.append(DupHit(file=f.name, vuln_class=vc,
+                               priors=by_vc[vc], hits_in_file=f.lines))
+    return hits
 
 
 def summarize(handle: str) -> ReconSummary:

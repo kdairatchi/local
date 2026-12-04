@@ -114,3 +114,63 @@ def test_subdirectories_are_skipped(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     s = recon_summary.summarize("withsub")
     names = {f.name for f in s.files}
     assert names == {"gf-rce.txt"}
+
+
+# -- Dup check tests -------------------------------------------------------
+
+
+def _stub_reports(monkeypatch: pytest.MonkeyPatch, rows: list[dict]) -> None:
+    """Replace _query_reports_db with a fixed reply."""
+    monkeypatch.setattr(recon_summary, "_query_reports_db",
+                         lambda handle, timeout_s=15.0: rows)
+
+
+def test_dupcheck_flags_overlap(fake_target: Path,
+                                 monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_reports(monkeypatch, [
+        {"id": 1, "vuln_class": "xss", "url": "hackerone.com/reports/1",
+         "title": "Stored XSS in login", "upvotes": 42},
+        {"id": 2, "vuln_class": "sqli", "url": "hackerone.com/reports/2",
+         "title": "SQLi in search", "upvotes": 100},
+    ])
+    s = recon_summary.summarize("essity")
+    dups = recon_summary.dupcheck(s)
+    files = {d.file: d for d in dups}
+    # gf-xss.txt has 5 hits in the fixture → should flag.
+    assert "gf-xss.txt" in files
+    assert files["gf-xss.txt"].vuln_class == "xss"
+    assert files["gf-xss.txt"].hits_in_file == 5
+    assert len(files["gf-xss.txt"].priors) == 1
+    # gf-sqli.txt was NOT in the fixture → the SQLi prior has nothing to
+    # collide with and is correctly skipped.
+    assert "gf-sqli.txt" not in files
+
+
+def test_dupcheck_empty_when_no_priors(fake_target: Path,
+                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_reports(monkeypatch, [])
+    s = recon_summary.summarize("essity")
+    assert recon_summary.dupcheck(s) == []
+
+
+def test_dupcheck_skips_empty_classifier_files(tmp_path: Path,
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(recon_summary, "TARGETS_ROOT", tmp_path / "targets")
+    recon = tmp_path / "targets" / "foo" / "recon"
+    recon.mkdir(parents=True)
+    (recon / "gf-xss.txt").write_text("")  # 0 hits → should not collide
+    _stub_reports(monkeypatch, [
+        {"id": 1, "vuln_class": "xss", "url": "x", "title": "y"}
+    ])
+    s = recon_summary.summarize("foo")
+    assert recon_summary.dupcheck(s) == []
+
+
+def test_dupcheck_ignores_unknown_vuln_class(fake_target: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    # A prior with an exotic class we have no classifier for → ignored.
+    _stub_reports(monkeypatch, [
+        {"id": 1, "vuln_class": "exotic-weirdness-999", "url": "x", "title": "y"}
+    ])
+    s = recon_summary.summarize("essity")
+    assert recon_summary.dupcheck(s) == []

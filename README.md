@@ -121,7 +121,7 @@ Grouped in `/help`. The highlights:
 **Hunt cycle**
 - `/target add|list|show` — scaffold `~/claude-bug-bounty/targets/<handle>/`
 - `/csv <path>` — import a scope CSV (HackerOne `scopes_for_<h>_at_*.csv`, Bugcrowd, Intigriti); auto-detects handle from filename, merges into SCOPE.md preserving human sections, writes `scope/scope.json`
-- `/recon <handle>` — summarize a target's `recon/` folder; classifier hits (gf-rce, gf-xss, reflections, cdc-hits, CMS signals) sort to the top with per-file line + size
+- `/recon <handle> [--dupcheck]` — summarize a target's `recon/` folder; classifier hits sort to the top. `--dupcheck` cross-references priority-0 gf-* classes against bbcli's reports DB so you don't waste time on a vuln class that already has a public report on this program
 - `/smart <handle> [--run]` — router picks phase + runtime from retro state
 - `/cvss <vector>` — pure-Python CVSS 3.1 Base
 - `/scope diff <handle>` — live vs. last snapshot

@@ -1511,6 +1511,138 @@ def test_mcp_workflow_list_shape(tmp_path, monkeypatch):
     assert "alpha" in names
 
 
+# ---------------------------------------------------------------------------
+# dashboard
+# ---------------------------------------------------------------------------
+
+def test_dashboard_empty_when_no_sources(tmp_path, monkeypatch):
+    from argus import dashboard, evidence
+    monkeypatch.setattr(dashboard, "SHARED_JOURNAL", tmp_path / "nope.jsonl")
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    data = dashboard.collect()
+    assert data.rows == []
+    assert data.aggregate_wins == 0
+
+
+def test_dashboard_aggregates_journal_and_evidence(tmp_path, monkeypatch):
+    from argus import dashboard, evidence
+    journal = tmp_path / "hunt.jsonl"
+    _write(journal, ts=_iso(), target="acme", severity="high",
+           vuln_class="ssti", technique="brain:claude", action="finding")
+    _write(journal, ts=_iso(), target="acme", severity="low",
+           vuln_class="ssrf", technique="brain:claude", action="attempt")
+    _write(journal, ts=_iso(), target="bravo", severity="medium",
+           vuln_class="idor", technique="brain:claude", action="finding")
+    monkeypatch.setattr(dashboard, "SHARED_JOURNAL", journal)
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(evidence, "SHARED_JOURNAL", journal)
+    evidence.create_bucket("acme", title="SSTI PoC", severity="high",
+                            vuln_class="ssti", mirror_to_journal=False)
+    data = dashboard.collect()
+    handles = {r.handle: r for r in data.rows}
+    assert "acme" in handles and "bravo" in handles
+    assert handles["acme"].wins == 1
+    assert handles["acme"].attempts == 2
+    assert handles["acme"].evidence_buckets == 1
+    assert handles["acme"].sev_mix["high"] == 1
+    assert handles["bravo"].wins == 1
+    assert data.aggregate_wins == 2
+    assert data.aggregate_evidence == 1
+
+
+def test_dashboard_sev_mix_formatting():
+    from argus.dashboard import _fmt_sev_mix
+    from collections import Counter
+    assert _fmt_sev_mix(Counter()) == "—"
+    assert "H2" in _fmt_sev_mix(Counter({"high": 2}))
+    s = _fmt_sev_mix(Counter({"critical": 1, "high": 2, "low": 3}))
+    assert "C1" in s and "H2" in s and "L3" in s
+
+
+def test_dashboard_fmt_age_buckets():
+    from argus.dashboard import _fmt_age
+    now = 1_000_000.0
+    assert _fmt_age(0, now) == "—"
+    assert _fmt_age(now - 30, now).endswith("s")
+    assert _fmt_age(now - 300, now).endswith("m")
+    assert _fmt_age(now - 7200, now).endswith("h")
+    assert _fmt_age(now - 2 * 86400, now).endswith("d")
+
+
+# ---------------------------------------------------------------------------
+# smart engine router
+# ---------------------------------------------------------------------------
+
+def test_smart_no_evidence_picks_recon(tmp_path, monkeypatch):
+    from argus import smart, evidence
+    monkeypatch.setattr(evidence, "EVIDENCE_ROOT", tmp_path / "ev")
+    monkeypatch.setattr(smart, "_has_scope_drift", lambda h: False)
+    monkeypatch.setattr(smart, "_pick_runtime", lambda: "llama")
+    p = smart.plan("acme")
+    assert p.phase == "recon"
+    assert p.runtime == "llama"
+    assert "no evidence" in p.rationale
+
+
+def test_smart_scope_drift_wins(tmp_path, monkeypatch):
+    from argus import smart
+    monkeypatch.setattr(smart, "_has_scope_drift", lambda h: True)
+    monkeypatch.setattr(smart, "_has_evidence", lambda h: True)
+    monkeypatch.setattr(smart, "_pick_runtime", lambda: "lmstudio")
+    p = smart.plan("acme")
+    assert p.phase == "scope-diff"
+    assert p.runtime == "lmstudio"
+
+
+def test_smart_retro_try_next_used(tmp_path, monkeypatch):
+    from argus import smart
+    monkeypatch.setattr(smart, "_has_scope_drift", lambda h: False)
+    monkeypatch.setattr(smart, "_has_evidence", lambda h: True)
+    monkeypatch.setattr(smart, "_try_next_class", lambda h: ("ssrf", []))
+    monkeypatch.setattr(smart, "_pick_runtime", lambda: "claude")
+    p = smart.plan("acme")
+    assert p.phase == "ssrf"
+    assert "try_next[0]" in p.rationale
+
+
+def test_smart_dead_classes_fallback_to_code_audit(tmp_path, monkeypatch):
+    from argus import smart
+    monkeypatch.setattr(smart, "_has_scope_drift", lambda h: False)
+    monkeypatch.setattr(smart, "_has_evidence", lambda h: True)
+    monkeypatch.setattr(smart, "_try_next_class",
+                        lambda h: (None, ["ssti", "ssrf", "idor", "xss"]))
+    monkeypatch.setattr(smart, "_pick_runtime", lambda: "claude")
+    p = smart.plan("acme")
+    assert p.phase == "code-audit"
+
+
+def test_smart_override_phase_respected(tmp_path, monkeypatch):
+    from argus import smart
+    monkeypatch.setattr(smart, "_pick_runtime", lambda: "claude")
+    p = smart.plan("acme", override_phase="xss", override_runtime="llama")
+    assert p.phase == "xss"
+    assert p.runtime == "llama"
+    assert p.argv == ["bbcli", "brain", "hunt", "acme",
+                       "--phase", "xss", "--runtime", "llama"]
+
+
+# ---------------------------------------------------------------------------
+# vulnx + searchsploit tools registered
+# ---------------------------------------------------------------------------
+
+def test_vulnx_and_searchsploit_tools_registered():
+    from argus.tools.registry import all_tools
+    tools = all_tools()
+    assert "vulnx" in tools
+    assert "searchsploit" in tools
+    # Schema sanity
+    v = tools["vulnx"]
+    assert "mode" in v.parameters["properties"]
+    assert set(v.parameters["required"]) == {"mode", "query"}
+    s = tools["searchsploit"]
+    assert "mode" in s.parameters["properties"]
+
+
 def test_mcp_scope_diff_first_run_returns_empty(tmp_path, monkeypatch):
     """First call for a handle writes a baseline and returns an empty diff."""
     from argus import scope_diff

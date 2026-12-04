@@ -113,11 +113,13 @@ def test_truncation_and_paging(make_agent, workdir):
 
 
 def test_compaction_resets_context(make_agent):
+    # soft_limit sized generously over the base system prompt + tool
+    # schemas so adding future tools doesn't flip compaction into turn 1.
     agent, client = make_agent([
-        reply("first", ctx=5000),
-        reply("- summary of work", ctx=5200),
+        reply("first", ctx=7000),
+        reply("- summary of work", ctx=7200),
         reply("continued", ctx=800),
-    ], soft_limit=4000, hard_limit=10000)
+    ], soft_limit=6000, hard_limit=14000)
     agent.run_turn("task one")
     agent.run_turn("task two")
     compact_req, after = client.sent[1], client.sent[2]

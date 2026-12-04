@@ -69,6 +69,8 @@ COMMANDS = {
     "hooks": "lifecycle hooks config: /hooks  ·  /hooks install  — copies starter hooks.toml",
     "capture": "unified finding + evidence + journal capture: /capture <handle> --title \"…\" [--sev H|M|L] [--vc <class>] [--har <path>] [--notes <text>]",
     "search": "friendly searxng wrapper: /search <query>  ·  /search --cve <q>  ·  /search --disclosed <handle>  ·  /search --subs <domain>",
+    "dashboard": "one-screen view of every handle: wins, sev-mix, evidence, snapshots, score, try-next",
+    "smart": "smart engine router — pick phase+runtime from retro: /smart <handle> [--phase P] [--runtime R] [--run]",
     "new": "start a new session (the current one stays saved)",
     "sessions": "list saved sessions for this folder (/sessions all for every folder)",
     "resume": "resume a session: /resume <number|id>",
@@ -877,6 +879,18 @@ def _handle_capture(agent: Agent, arg: str, console: Console) -> None:
                                 vuln_class=kwargs["vuln_class"],
                                 title=kwargs["title"])
     bucket = f.bucket()
+    # If a campaign is active, record this capture as part of it so
+    # /campaign report picks it up alongside the pilot's own findings.
+    campaign_id = None
+    try:
+        campaign_id = getattr(agent, "active_campaign_id", None)
+        if campaign_id:
+            attrs = {"campaign_id": campaign_id,
+                     "finding_id": f.finding_id,
+                     "evidence_bucket": str(bucket)}
+            (bucket / "campaign.json").write_text(json.dumps(attrs, indent=2))
+    except Exception:
+        pass
     if kwargs["har"]:
         har_src = Path(kwargs["har"]).expanduser()
         if har_src.exists():
@@ -890,6 +904,131 @@ def _handle_capture(agent: Agent, arg: str, console: Console) -> None:
     console.print(f"  [muted]Bucket:[/] {bucket}")
     console.print(f"  [muted]Journal row written to "
                   f"{evidence.SHARED_JOURNAL}[/]")
+    if campaign_id:
+        console.print(f"  [muted]Attached to campaign [accent]{campaign_id}[/][/]")
+
+
+def _handle_dashboard(arg: str, console: Console) -> None:
+    """/dashboard — one-screen view of every handle argus has touched.
+
+    Shows wins, attempts, sev-mix, evidence bucket count, scope snapshot
+    count, picker score, and the top try-next techniques. Aggregates
+    across the shared v2 journal + evidence root + scope-diff snapshots.
+    """
+    from rich.rule import Rule
+    from argus.dashboard import collect, _fmt_age, _fmt_sev_mix
+    try:
+        data = collect()
+    except Exception as e:
+        console.print(f"  [err]dashboard failed: {e}[/]")
+        return
+    if not data.rows:
+        console.print("  [muted]No activity yet. Journal + evidence + "
+                      "scope snapshots are empty.[/]")
+        console.print("  [muted]Run [accent]/capture[/] [muted]or a hunt "
+                      "to seed the first row.[/]")
+        return
+
+    now = time.time()
+    # Header strip.
+    header = (f"[muted]handles=[/][accent]{len(data.rows)}[/]  "
+              f"[muted]wins=[/][accent]{data.aggregate_wins}[/]  "
+              f"[muted]attempts=[/][accent]{data.aggregate_attempts}[/]  "
+              f"[muted]evidence=[/][accent]{data.aggregate_evidence}[/]  "
+              f"[muted]last_activity=[/][accent]"
+              f"{_fmt_age(data.last_activity_ts, now)} ago[/]")
+    console.print(Padding(Rule(title="[accent]argus dashboard[/]",
+                                characters="─"), (1, 0, 0, 0)))
+    console.print(Padding(header, (0, 0, 1, 2)))
+
+    t = Table(box=None, padding=(0, 2))
+    t.add_column("handle", style="accent")
+    t.add_column("wins", style="ok", justify="right")
+    t.add_column("att", style="muted", justify="right")
+    t.add_column("sev-mix", style="muted")
+    t.add_column("evid", style="muted", justify="right")
+    t.add_column("snaps", style="muted", justify="right")
+    t.add_column("score", style="muted", justify="right")
+    t.add_column("last", style="muted")
+    t.add_column("try-next", style="muted")
+
+    for r in data.rows[:40]:
+        try_next = ", ".join(r.try_next[:3]) if r.try_next else "—"
+        t.add_row(
+            r.handle,
+            str(r.wins) if r.wins else "·",
+            str(r.attempts),
+            _fmt_sev_mix(r.sev_mix),
+            str(r.evidence_buckets) if r.evidence_buckets else "·",
+            str(r.scope_snapshots) if r.scope_snapshots else "·",
+            f"{r.score:.1f}" if r.score else "·",
+            _fmt_age(r.last_ts, now),
+            try_next[:40],
+        )
+    console.print(Padding(t, (0, 0, 1, 2)))
+
+    if data.top_techniques:
+        parts = " · ".join(f"[accent]{k}[/] [muted]×{n}[/]"
+                           for k, n in data.top_techniques)
+        console.print(Padding(f"[muted]top techniques:[/] {parts}", (0, 0, 1, 2)))
+
+
+def _handle_smart(agent: Agent, arg: str, console: Console) -> None:
+    """/smart <handle> [--phase P] [--runtime R] [--run]
+
+    Smart engine router — decides which `bbcli brain hunt` call fits
+    this handle right now from scope/retro/evidence state. Prints the
+    planned argv + rationale; with --run, dispatches it via bbcli.
+    """
+    import shlex, subprocess
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /smart <handle> [--phase P] [--runtime R] [--run][/]")
+        return
+    handle = tokens[0]
+    override_phase = None
+    override_runtime = None
+    do_run = False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--phase" and i + 1 < len(tokens):
+            override_phase = tokens[i + 1]; i += 2; continue
+        if t == "--runtime" and i + 1 < len(tokens):
+            override_runtime = tokens[i + 1]; i += 2; continue
+        if t == "--run":
+            do_run = True; i += 1; continue
+        console.print(f"  [err]Unknown /smart arg: {t}[/]")
+        return
+    from argus.smart import plan as smart_plan
+    p = smart_plan(handle, override_phase, override_runtime)
+    console.print(f"  [muted]handle:[/] [accent]{p.handle}[/]")
+    console.print(f"  [muted]phase:[/]  [accent]{p.phase}[/]")
+    console.print(f"  [muted]runtime:[/][accent] {p.runtime}[/]")
+    console.print(f"  [muted]why:[/]    {p.rationale}")
+    console.print(f"  [muted]argv:[/]   [accent]{' '.join(p.argv)}[/]")
+    if agent.plan_mode:
+        console.print("  [warn]plan mode: not dispatching[/]")
+        return
+    if not do_run:
+        console.print("  [muted]--run to dispatch; omit to inspect only.[/]")
+        return
+    argv = bbcli_argv()
+    if argv is None:
+        console.print("  [err]bbcli not found[/]")
+        return
+    full = argv + p.argv[1:]  # swap "bbcli" for resolved argv
+    console.print(Padding(f"[muted]→ {' '.join(full)}[/]", (0, 0, 0, 2)))
+    try:
+        r = subprocess.run(full, timeout=3600, check=False)
+        marker = "ok" if r.returncode == 0 else "err"
+        console.print(f"  [{marker}]bbcli exit={r.returncode}[/]")
+    except subprocess.TimeoutExpired:
+        console.print("  [err]Timed out after 1h[/]")
 
 
 def _handle_search(arg: str, console: Console) -> None:
@@ -1889,6 +2028,13 @@ def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
         # Fired from the pilot thread — Rich console is thread-safe for print.
         console.print(f"  [muted][auto][/] {msg}")
 
+    # Plan mode on the agent forces dry_run on any pilot it dispatches.
+    # Rationale: /plan on should stop every side effect, not just tool
+    # dispatch. A pilot that writes to the journal while plan mode is
+    # on would surprise the operator.
+    if agent.plan_mode and not dry_run:
+        dry_run = True
+        console.print("  [muted]plan mode: pilot flipped to --dry-run[/]")
     pilot = Pilot(handle, phases=phases, budget_s=budget_s,
                   max_findings=max_findings, dry_run=dry_run, on_event=_event)
     agent.pilot = pilot
@@ -2623,6 +2769,10 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_capture(agent, arg, console)
     elif cmd == "search":
         _handle_search(arg, console)
+    elif cmd == "dashboard":
+        _handle_dashboard(arg, console)
+    elif cmd == "smart":
+        _handle_smart(agent, arg, console)
     elif cmd == "help":
         console.print(f"  [muted]Current mode:[/] [accent]{agent.mode}[/] "
                       f"[muted](flip with /mode)[/]")

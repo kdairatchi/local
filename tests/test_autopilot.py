@@ -237,6 +237,61 @@ def test_gc_dry_run_does_not_mutate_file(journal):
     assert before == after
 
 
+def test_gc_drops_garbage_handle_rows(journal):
+    # Mix of legit and garbage-handle targets. All recent (within keep
+    # window), all informational — the only reason to drop them is the
+    # sanity filter on `target`.
+    _write(journal, ts=_iso(offset_s=86400), target="mapbox",
+           severity="informational", vuln_class="xss", technique="brain:c")
+    _write(journal, ts=_iso(offset_s=86400), target="acme",
+           severity="informational", vuln_class="xss", technique="brain:c")
+    _write(journal, ts=_iso(offset_s=86400),
+           target='{"query":"{__typename}"}',
+           severity="informational", vuln_class="xss", technique="brain:c")
+    _write(journal, ts=_iso(offset_s=86400),
+           target='aura.context={"mode":"proxy"}',
+           severity="informational", vuln_class="xss", technique="brain:c")
+    _write(journal, ts=_iso(offset_s=86400), target="local",
+           severity="informational", vuln_class="xss", technique="brain:c")
+
+    res = journal_gc.run(before_days=90, keep_per_target=20, dry_run=False)
+    assert res.reason_counts.get("garbage-handle") == 2
+    survived = [json.loads(l) for l in journal.read_text().splitlines()
+                if l.startswith("{")]
+    survived_targets = {e.get("target") for e in survived}
+    assert "mapbox" in survived_targets
+    assert "acme" in survived_targets
+    assert "local" in survived_targets  # legit sentinel, not garbage
+    assert '{"query":"{__typename}"}' not in survived_targets
+    assert 'aura.context={"mode":"proxy"}' not in survived_targets
+
+
+def test_gc_preserves_garbage_when_flag_disabled(journal):
+    _write(journal, ts=_iso(offset_s=86400),
+           target='{"query":"{__typename}"}',
+           severity="informational", vuln_class="xss", technique="brain:c")
+    res = journal_gc.run(before_days=90, keep_per_target=20, dry_run=False,
+                          drop_garbage_handles=False)
+    assert res.reason_counts.get("garbage-handle", 0) == 0
+    survived = [json.loads(l) for l in journal.read_text().splitlines()
+                if l.startswith("{")]
+    survived_targets = [e.get("target") for e in survived]
+    assert '{"query":"{__typename}"}' in survived_targets
+
+
+def test_gc_does_not_rescue_garbage_via_keep_tail(journal):
+    """A garbage-handle row near the end of the file must not get
+    rescued by the per-target keep-tail pass just because it was
+    recent."""
+    for _ in range(3):
+        _write(journal, ts=_iso(offset_s=3600),
+               target='{"q":"__typename"}',
+               severity="high", vuln_class="xss", technique="brain:c")
+    res = journal_gc.run(before_days=90, keep_per_target=20, dry_run=False)
+    assert res.reason_counts.get("garbage-handle") == 3
+    assert "__typename" not in journal.read_text()
+
+
 # ---------------------------------------------------------------------------
 # stack_routing (no journal needed)
 # ---------------------------------------------------------------------------

@@ -29,6 +29,10 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+# Reuse the picker's sanity regex so gc and the live filter agree on
+# what "garbage" means. Keeping the authority in one place.
+from argus.target_picker import _is_sane_handle
+
 
 SHARED_JOURNAL = Path("~/.claude-bug-bounty/hunt_journal.jsonl").expanduser()
 
@@ -145,6 +149,7 @@ def run(
     before_days: int = 90,
     keep_per_target: int = 20,
     dry_run: bool = False,
+    drop_garbage_handles: bool = True,
     journal_path: Path | None = None,
 ) -> GCResult:
     """Scan and rewrite the journal. Returns what happened.
@@ -152,6 +157,12 @@ def run(
     before_days: drop entries older than this (unless kept by rule below)
     keep_per_target: always retain at least the last N entries per target,
                      counted after medium+ wins are already preserved
+    drop_garbage_handles: drop entries whose `target` field is not a
+                     sane handle (e.g. JSON blobs or query strings written
+                     by an upstream tool). These rows poll /pick and
+                     /digest with lines like `'{"query":"..."}'`. On by
+                     default; disable only if you want to preserve
+                     corrupt rows for forensic review.
     """
     jpath = journal_path or SHARED_JOURNAL
     if not jpath.exists():
@@ -180,6 +191,9 @@ def run(
     # First pass: mark entries kept by hard rules (medium+ wins; malformed).
     kept_idx: set[int] = set()
     reason_counts: dict[str, int] = {}
+    # Rows the garbage-handle filter says to drop, tracked separately so
+    # the later per-target "keep tail" pass can't rescue them.
+    garbage_idx: set[int] = set()
 
     def mark(i: int) -> None:
         kept_idx.add(i)
@@ -187,6 +201,18 @@ def run(
     for i, (ts, e, raw) in enumerate(entries):
         if not e:  # malformed JSON
             mark(i); continue
+        # Garbage-handle filter runs first — a row whose target is a JSON
+        # blob or query string is corrupt data. We don't try to recover
+        # it, no matter what severity it claims (we don't know which
+        # target the "finding" was actually on).
+        if drop_garbage_handles:
+            tgt = str(e.get("target", "")).strip().lower()
+            # Allow "local" + empty: the pilot-less /finding default is
+            # legit, not a garbage handle. target_picker filters it
+            # elsewhere by name.
+            if tgt and tgt != "local" and not _is_sane_handle(tgt):
+                garbage_idx.add(i)
+                continue
         sev = str(e.get("severity", "")).lower()
         vc = str(e.get("vuln_class", "")).strip()
         if sev in KEEP_SEVERITIES and vc:
@@ -197,10 +223,11 @@ def run(
             mark(i); continue
 
     # Second pass: keep the last `keep_per_target` entries per target among
-    # those not already kept. Walk from newest to oldest.
+    # those not already kept. Walk from newest to oldest. Garbage rows
+    # are never rescued here — their target field is meaningless.
     by_target: dict[str, list[int]] = {}
     for i, (ts, e, _raw) in enumerate(entries):
-        if not e:
+        if not e or i in garbage_idx:
             continue
         tgt = str(e.get("target", "")).lower() or "__global__"
         by_target.setdefault(tgt, []).append(i)
@@ -219,7 +246,10 @@ def run(
         else:
             dropped += 1
             # Classify why it was dropped for the summary.
-            if ts is not None:
+            if i in garbage_idx:
+                reason_counts["garbage-handle"] = \
+                    reason_counts.get("garbage-handle", 0) + 1
+            elif ts is not None:
                 age_days = (time.time() - ts) / 86400
                 if age_days >= before_days:
                     reason_counts["aged-out"] = reason_counts.get("aged-out", 0) + 1

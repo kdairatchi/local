@@ -184,7 +184,8 @@ class LMStudioClient:
     def list_models(self) -> list[str]:
         records = self._model_records()
         if records:
-            chat = [m for m in records if m.get("type") != "embeddings" and m.get("id")]
+            chat = [m for m in records
+                    if m.get("type") not in ("embedding", "embeddings") and m.get("id")]
             chat.sort(key=lambda m: m.get("state") != "loaded")
             return [m["id"] for m in chat]
         try:
@@ -197,11 +198,42 @@ class LMStudioClient:
         """Return LM Studio runtime metadata, including loaded context size."""
         server_root = self.base_url.removesuffix("/v1")
         try:
-            r = self.http.get(f"{server_root}/api/v0/models", headers=self._headers())
+            r = self.http.get(f"{server_root}/api/v1/models", headers=self._headers())
             r.raise_for_status()
-            return [m for m in r.json().get("data", []) if isinstance(m, dict)]
+            models = r.json().get("models", [])
+            records: list[dict] = []
+            for model in models:
+                if not isinstance(model, dict) or not model.get("key"):
+                    continue
+                instances = model.get("loaded_instances") or []
+                if instances:
+                    for instance in instances:
+                        records.append({
+                            "id": instance.get("id") or model["key"],
+                            "model_key": model["key"],
+                            "type": model.get("type"),
+                            "state": "loaded",
+                            "loaded_context_length":
+                                (instance.get("config") or {}).get("context_length", 0),
+                            "max_context_length": model.get("max_context_length", 0),
+                        })
+                else:
+                    records.append({
+                        "id": model["key"],
+                        "model_key": model["key"],
+                        "type": model.get("type"),
+                        "state": "not-loaded",
+                        "max_context_length": model.get("max_context_length", 0),
+                    })
+            return records
         except (httpx.HTTPError, ValueError):
-            return []
+            # LM Studio before 0.4 exposed equivalent metadata through v0.
+            try:
+                r = self.http.get(f"{server_root}/api/v0/models", headers=self._headers())
+                r.raise_for_status()
+                return [m for m in r.json().get("data", []) if isinstance(m, dict)]
+            except (httpx.HTTPError, ValueError):
+                return []
 
     def _pick_model(self) -> str:
         if self.model:
@@ -220,7 +252,8 @@ class LMStudioClient:
     def props(self) -> dict:
         model = self._pick_model()
         records = self._model_records()
-        record = next((m for m in records if m.get("id") == model), {})
+        record = next((m for m in records
+                       if model in (m.get("id"), m.get("model_key"))), {})
         n_ctx = int(record.get("loaded_context_length") or 0)
         return {
             "model_path": model,

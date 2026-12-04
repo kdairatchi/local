@@ -42,7 +42,7 @@ COMMANDS = {
     "doctor": "full environment diagnostic: backend, bbcli, rscan, journal, cronlord, MCP, hooks, slash commands, workflows, skills",
     "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
-    "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus] · /journal gc [--before Nd] [--keep N] [--dry-run] · /journal check",
+    "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus] · /journal gc [--before Nd] [--keep N] [--dry-run] [--no-drop-garbage] · /journal check",
     "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] (replays crashed phases) · /auto retro <handle> · /auto report <handle> [--out path] · /auto config <handle>",
     "pick": "non-biased target picker: /pick [--limit N]  — ranks handles by actual journal evidence (payout/hour, freshness, dead-class count)",
     "campaign": "multi-target autopilot: /campaign h1 h2 h3 [--parallel N] [--budget-each S] [--max-findings-each N] · /campaign status · /campaign stop · /campaign resume · /campaign report [--out path]",
@@ -2734,12 +2734,15 @@ def _handle_auto(agent: Agent, arg: str, console: Console) -> None:
 
 
 def _journal_gc(arg: str, console: Console) -> None:
-    """/journal gc [--before Nd] [--keep N] [--dry-run]
+    """/journal gc [--before Nd] [--keep N] [--dry-run] [--no-drop-garbage]
 
     Prunes the shared v2 journal, with these rules always on:
       - every medium+ finding is retained forever (historical dead-class signal)
       - the last N entries per target are retained (default 20)
       - a .bak snapshot is written before any truncation
+      - rows whose target is a JSON blob or query string (e.g.
+        `'{"query":"{__typename}"}'`) are dropped as corrupt data;
+        pass --no-drop-garbage to preserve them for forensic review
     """
     import shlex
     from argus.journal_gc import run as _gc_run, SHARED_JOURNAL as _J
@@ -2748,6 +2751,7 @@ def _journal_gc(arg: str, console: Console) -> None:
     before_days = 90
     keep_per_target = 20
     dry_run = False
+    drop_garbage = True
     i = 0
     while i < len(tokens):
         t = tokens[i]
@@ -2770,10 +2774,15 @@ def _journal_gc(arg: str, console: Console) -> None:
             i += 2; continue
         if t == "--dry-run":
             dry_run = True; i += 1; continue
+        if t == "--no-drop-garbage":
+            drop_garbage = False; i += 1; continue
         console.print(f"  [err]Unknown /journal gc flag {t!r}[/]")
         return
     try:
-        res = _gc_run(before_days=before_days, keep_per_target=keep_per_target, dry_run=dry_run)
+        res = _gc_run(before_days=before_days,
+                       keep_per_target=keep_per_target,
+                       dry_run=dry_run,
+                       drop_garbage_handles=drop_garbage)
     except RuntimeError as e:
         console.print(f"  [err]{e}[/]")
         return

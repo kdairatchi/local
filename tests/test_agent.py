@@ -209,6 +209,13 @@ def test_initial_prompt_over_hard_limit_fails_without_model_call(make_agent):
     assert client.sent == []
 
 
+def test_initial_prompt_between_soft_and_hard_skips_compaction(make_agent):
+    agent, client = make_agent([reply("ok")], soft_limit=1, hard_limit=100_000)
+    assert agent.run_turn("go") == "ok"
+    assert len(client.sent) == 1
+    assert agent.conv.compactions == 0
+
+
 def test_bash_guard_allows_non_python_scripts():
     from argus.tools.shell import looks_like_file_edit
     node = "ego-browser nodejs <<'EOF'\nconst fs = await import('node:fs');\nstream.write('x')\nEOF"

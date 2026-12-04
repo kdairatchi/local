@@ -62,6 +62,7 @@ COMMANDS = {
     "oneliners": "proven bb one-liners: /oneliners · /oneliners <phase> · /oneliners show <id> [<handle>]  (render with target paths substituted) · /oneliners run <id> <handle> --exec  (render + execute in shell). IDs like 'xss/2' are stable across sessions.",
     "multi": "multi-target /run — SMART defaults: /multi <h1> <h2> ...  (auto-picks phases per handle via /fingerprint). Override with --phases or --no-auto. Flags: --mode cli|ai, --dry-run.",
     "history": "recent /run activity from hunt_journal: /history · /history <handle> · /history --limit N. Groups contiguous steps per target into runs, shows target · steps · status mix · elapsed · phases.",
+    "next": "what to hunt next, ranked: /next [--limit N]. Reads targets/ + journal + /fingerprint per handle, scores by locked/fresh/campaigns/fail-signal/stale, prints the single-line next command for the top pick.",
     "arsenal": "arsenal: /arsenal  (launch Go TUI, 200+ cheats, auto-paste selected)  ·  /arsenal html  (open local 310KB field manual in browser)  ·  /arsenal --search <q>  ·  /arsenal --category <c>  ·  /arsenal --where",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
@@ -135,7 +136,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
       "arsenal", "jsattack", "run", "gaps", "fingerprint", "oneliners",
-      "multi", "history"],
+      "multi", "history", "next"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -3138,6 +3139,49 @@ def _handle_run(arg: str, console: Console) -> None:
                        "Drop --dry-run to run.[/]")
         return
 
+    # Log directory for this /run — one file per step, timestamped so
+    # re-runs don't clobber each other. Closes gap nit #10
+    # (/run output not captured).
+    run_ts = time.strftime("%Y%m%d-%H%M%S")
+    log_root = tdir / "findings" / "run-logs" / run_ts
+    try:
+        log_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        log_root = None  # best-effort; non-capturing exec still works
+
+    def _exec_capture(full_argv: list[str], log_name: str) -> int | None:
+        """Exec `full_argv`, tee output to a log file, return rc.
+
+        Uses `bash -c 'set -o pipefail; cmd 2>&1 | tee log'` so most
+        tools still detect a terminal-ish stdout (preserves nuclei
+        progress, sqlmap bars) while we persist the output. On
+        non-POSIX or if the log dir isn't writable, falls back to
+        direct exec without capture.
+        """
+        if log_root is None:
+            try:
+                return subprocess.run(
+                    full_argv,
+                    cwd=str(Path.home() / "claude-bug-bounty"),
+                    check=False,
+                ).returncode
+            except FileNotFoundError:
+                return 127
+        log_path = log_root / f"{log_name}.log"
+        cmd_str = " ".join(shlex.quote(a) for a in full_argv)
+        bash_cmd = (
+            f"set -o pipefail; {cmd_str} 2>&1 | "
+            f"tee {shlex.quote(str(log_path))}"
+        )
+        try:
+            return subprocess.run(
+                ["bash", "-c", bash_cmd],
+                cwd=str(Path.home() / "claude-bug-bounty"),
+                check=False,
+            ).returncode
+        except FileNotFoundError:
+            return 127
+
     console.print()
     outcomes: list[tuple[int, str, str, float, int | None]] = []
     overall_start = time.monotonic()
@@ -3178,11 +3222,7 @@ def _handle_run(arg: str, console: Console) -> None:
                 console.print(f"    [muted]→ {first}[/] "
                                f"[muted]$[/] [accent]{cmd_shown}[/]")
                 try:
-                    rc = subprocess.run(
-                        full,
-                        cwd=str(Path.home() / "claude-bug-bounty"),
-                        check=False,
-                    ).returncode
+                    rc = _exec_capture(full, f"{i:02d}-{first}")
                 except KeyboardInterrupt:
                     console.print(f"    [err]step {i} cancelled — "
                                    "aborting /run[/]")
@@ -3202,20 +3242,15 @@ def _handle_run(arg: str, console: Console) -> None:
                 console.print(f"    [muted]→ {first}[/] "
                                f"[muted]$[/] [accent]{cmd_shown}[/]")
                 try:
-                    rc = subprocess.run(
-                        full,
-                        cwd=str(Path.home() / "claude-bug-bounty"),
-                        check=False,
-                    ).returncode
+                    rc = _exec_capture(full, f"{i:02d}-{first}")
                 except KeyboardInterrupt:
                     console.print(f"    [err]step {i} cancelled — "
                                    "aborting /run[/]")
                     return
-                except FileNotFoundError:
+                if rc == 127:
                     console.print(f"    [err]binary missing: {argv0}[/]")
-                    rc = 127
                     status = "skip"
-                if rc is not None and rc not in (0, 1, 2):
+                elif rc is not None and rc not in (0, 1, 2):
                     status = "fail"
         elapsed = time.monotonic() - step_start
         glyph = {"ok": "[ok]✓[/]", "fail": "[err]✗[/]",
@@ -3265,6 +3300,9 @@ def _handle_run(arg: str, console: Console) -> None:
                    f"[muted]{skip_n} skip · total {total:4.1f}s[/]"),
         border_style="muted", padding=(0, 1), expand=False,
     ), (0, 0, 0, 2)))
+    if log_root is not None:
+        console.print(f"  [muted]Logs: [accent]{log_root}[/] "
+                       f"[muted]({len(outcomes)} step file(s))[/]")
     console.print(f"  [muted]Next: [accent]/target dashboard {handle}[/] "
                    "[muted]· [accent]/rce probe {handle}[/] "
                    "[muted](if OOB alive) · "
@@ -3322,25 +3360,16 @@ def _handle_gaps(arg: str, console: Console) -> None:
          "/tools) or drop the reference."),
 
         # ---- nit ----
-        ("nit", "/run output not captured — only rc + elapsed journaled",
-         "Subprocess output streams straight to the TTY. A `--log "
-         "<file>` or auto-tee under targets/<h>/findings/run-logs/"
-         "<step>.log would help retrospectives see WHAT a tool "
-         "produced beyond the summary row."),
         ("nit", "pre-hunt gate triggers on casual 'recon' keyword",
          "bbcli-repo hook (~/claude-bug-bounty/hooks/pre_hunt_gate.py) "
          "regex-matches 'recon' or 'research' anywhere in the user "
          "prompt, including this conversation's casual mentions. "
          "One-line regex fix in that repo — not sift-side."),
-        ("nit", "arsenal-ng, jsattack doctor rows: version probes serial",
-         "Both version probes run serially with 2s timeout each in "
-         "/doctor. On a slow system that's up to 4s added to a "
-         "/doctor run. ThreadPoolExecutor would parallelize cheaply."),
-        ("nit", "cve-match + ssrf + lfi + cors: same nuclei binary",
-         "Four phases dispatch the same nuclei with different -tags. "
-         "Not wrong, but running /run <h> --phases ssrf,lfi,cve-match,"
-         "cors-misconfig will boot nuclei four times. A combined "
-         "-tags call would be ~4x faster."),
+        ("nit", "ffuf http-fuzz runner still templated",
+         "ffuf needs a real URL target. The cli runner outputs "
+         "`-u FUZZ://REPLACE-WITH-HOST/FUZZ` as a placeholder; exec "
+         "won't resolve that to something useful. Needs a live-hosts "
+         "loop, or should be marked advisory-only in cli mode."),
     ]
 
     # Filter by severity if arg given.
@@ -3660,6 +3689,186 @@ def _oneliners_render(
         return
     status = "[ok]ok[/]" if rc == 0 else f"[err]rc={rc}[/]"
     console.print(f"  {status}")
+
+
+def _handle_next(arg: str, console: Console) -> None:
+    """/next [--limit N] — recommend what to hunt next.
+
+    Ranks every scaffolded target by actionability:
+      + locked scope (ready for /run) vs needs /target lock
+      + no prior /run in journal → fresh surface
+      + has prior /run with failures → investigate
+      + has fingerprint signal → paid phases pre-identified
+      - stale: last run >14d ago AND no findings → defer
+
+    One row per target with: score, state, next command to run.
+    Not a replacement for payout-analyst (that's $/hour); this
+    answers "what's the next useful keystroke?"
+    """
+    import json as _json
+    from argus import fingerprint as fp_mod
+    from argus import scope_gate
+    from argus import targets as targets_mod
+    from argus.run_plan import HUNT_JOURNAL
+
+    tokens = arg.split() if arg else []
+    limit = 10
+    i = 0
+    while i < len(tokens):
+        if tokens[i] == "--limit" and i + 1 < len(tokens):
+            try:
+                limit = max(1, min(100, int(tokens[i + 1])))
+            except ValueError:
+                console.print(f"  [err]--limit expects int[/]")
+                return
+            i += 2
+        else:
+            console.print(f"  [err]Unknown arg: {tokens[i]}[/]")
+            return
+
+    root = targets_mod.TARGETS_ROOT
+    if not root.is_dir():
+        console.print(f"  [muted]No targets scaffolded at {root}.[/]")
+        return
+
+    # Journal index: target → (last_ts, run_count, any_fail)
+    j_index: dict[str, dict] = {}
+    if HUNT_JOURNAL.exists():
+        try:
+            with HUNT_JOURNAL.open() as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = _json.loads(line)
+                    except _json.JSONDecodeError:
+                        continue
+                    if row.get("kind") != "run-step":
+                        continue
+                    t = row.get("target", "")
+                    if not t:
+                        continue
+                    rec = j_index.setdefault(t, {
+                        "last_ts": "", "runs": 0, "any_fail": False,
+                    })
+                    ts = row.get("ts", "")
+                    if ts > rec["last_ts"]:
+                        rec["last_ts"] = ts
+                    rec["runs"] += 1
+                    if row.get("status") == "fail":
+                        rec["any_fail"] = True
+        except OSError:
+            pass
+
+    now_sec = time.time()
+    def _parse_ts(s: str) -> float:
+        try:
+            return time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+        except (ValueError, TypeError):
+            return 0.0
+
+    recommendations: list[dict] = []
+    for tdir in sorted(root.iterdir()):
+        if not tdir.is_dir() or tdir.name.startswith("."):
+            continue
+        handle = tdir.name
+        if not (tdir / "SCOPE.md").exists():
+            continue   # not a real target folder
+
+        scope_json = tdir / "scope" / "scope.json"
+        locked = scope_json.is_file()
+        j = j_index.get(handle, {"last_ts": "", "runs": 0,
+                                   "any_fail": False})
+        last_ts_sec = _parse_ts(j["last_ts"])
+        days_since = ((now_sec - last_ts_sec) / 86400.0) \
+                      if last_ts_sec else None
+
+        # Fingerprint: cheap filesystem read.
+        fp = fp_mod.fingerprint(handle)
+        fp_suggestions = len(fp.suggestions)
+
+        # Scoring:
+        # +10 if locked (ready), +5 if needs lock (one command away)
+        # +5 if no runs yet (fresh surface)
+        # +3 per fingerprint suggestion (up to +9)
+        # +2 if any_fail (needs investigation)
+        # -4 if stale (>14d) with no fingerprint signal
+        score = 0
+        reasons: list[str] = []
+        if locked:
+            score += 10
+            reasons.append("locked")
+        else:
+            score += 5
+            reasons.append("needs-lock")
+        if j["runs"] == 0:
+            score += 5
+            reasons.append("fresh")
+        if fp_suggestions:
+            bonus = min(fp_suggestions * 3, 9)
+            score += bonus
+            reasons.append(f"+{fp_suggestions} campaign")
+        if j["any_fail"]:
+            score += 2
+            reasons.append("has-fail")
+        if days_since is not None and days_since > 14 and not fp_suggestions:
+            score -= 4
+            reasons.append(f"stale {int(days_since)}d")
+
+        # Suggest next command:
+        if not locked:
+            next_cmd = f"/target lock {handle}"
+        elif j["runs"] == 0:
+            next_cmd = f"/run {handle}"
+        elif fp_suggestions:
+            next_cmd = f"/run {handle}   # re-run with fresh fingerprint"
+        else:
+            next_cmd = f"/target dashboard {handle}"
+
+        recommendations.append({
+            "handle": handle,
+            "score": score,
+            "locked": locked,
+            "runs": j["runs"],
+            "last": (f"{int(days_since)}d ago" if days_since is not None
+                      else "never"),
+            "campaigns": fp_suggestions,
+            "any_fail": j["any_fail"],
+            "next_cmd": next_cmd,
+            "reasons": reasons,
+        })
+
+    if not recommendations:
+        console.print(f"  [muted]No targets found at {root}. "
+                       "Run [accent]/target add <handle>[/] "
+                       "[muted]to scaffold one.[/]")
+        return
+
+    recommendations.sort(key=lambda r: (-r["score"], r["handle"]))
+    recommendations = recommendations[:limit]
+
+    console.print(Padding(Panel(
+        f"[accent]/next[/] · [muted]{len(recommendations)} "
+        f"candidate(s), ranked[/]",
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+
+    t = Table(box=None, padding=(0, 1), expand=True, show_header=True)
+    t.add_column("score", style="muted", justify="right", width=5)
+    t.add_column("target", style="accent", max_width=18)
+    t.add_column("state", style="muted", max_width=30, overflow="fold")
+    t.add_column("runs", style="muted", justify="right", width=4)
+    t.add_column("last", style="muted", width=10)
+    t.add_column("next", style="ok", overflow="fold")
+    for r in recommendations:
+        t.add_row(
+            str(r["score"]), r["handle"], ", ".join(r["reasons"]),
+            str(r["runs"]), r["last"], r["next_cmd"],
+        )
+    console.print(Padding(t, (0, 0, 0, 4)))
+    console.print(f"  [muted]Top pick: [accent]"
+                   f"{recommendations[0]['next_cmd']}[/]")
 
 
 def _handle_history(arg: str, console: Console) -> None:
@@ -5940,6 +6149,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_multi(arg, console)
     elif cmd == "history":
         _handle_history(arg, console)
+    elif cmd == "next":
+        _handle_next(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

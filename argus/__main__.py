@@ -21,6 +21,8 @@ from prompt_toolkit.styles import Style
 from rich.console import Console
 from rich.markdown import Markdown
 from rich.padding import Padding
+from rich.panel import Panel
+from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
@@ -55,7 +57,8 @@ COMMANDS = {
     "tools": "two inventories: /tools  (~/tools grouped by phase)  ·  /tools --phase <name>  ·  /tools --unmapped  ·  /tools --bbcli  (~/claude-bug-bounty/tools grouped by function tag — platform-h1, programs-db, scope-mgmt, reports, intel, …)  ·  /tools --bbcli --tag <name>  ·  /tools --bbcli --grep <substring>",
     "arsenal": "launch arsenal-ng (Orange-Cyberdefense 200+ pentest cheat-sheets, Go TUI): /arsenal  ·  /arsenal --search <query>  ·  /arsenal --category <cat>  ·  /arsenal --where  — TTY passthrough; TUI injects selected cheat into parent terminal",
     "jsattack": "kdairatchi's jsattack 2.1+ CLI — JS hunting pipeline: /jsattack all -u <target> · recon · analyze · libs · sourcemaps · secrets · sinks · postmsg · probe · mobile · chain <report.json> · validate · triage · diff · gori",
-    "run": "full-workflow ONE-LINER: /run <handle> [--phases a,b,c] [--mode cli|ai] [--dry-run] — chains lock → recon → triage → classify → <phases> → dashboard. DEFAULT --mode cli: pure tooling, no LLM (runs ~/claude-bug-bounty/tools/recon_chain.sh et al). --mode ai routes through bbcli brain hunt (LLM). Scope-gated at step 1.",
+    "run": "full-workflow ONE-LINER: /run <handle> [--phases a,b,c] [--mode cli|ai] [--dry-run] — chains lock → recon → triage → classify → <phases> → dashboard. DEFAULT --mode cli: pure tooling, no LLM (runs ~/claude-bug-bounty/tools/recon_chain.sh + jsattack for js-attack). --mode ai routes through bbcli brain hunt (LLM). Scope-gated at step 1. Visual output: plan panel, step rules, per-step elapsed+rc, summary table.",
+    "gaps": "honest list of what sift CAN'T do yet, grouped by severity: /gaps · /gaps important · /gaps moderate · /gaps nit. Each row is a verbatim single-line claim — no paraphrasing, no 'could potentially'.",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -127,7 +130,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
-      "arsenal", "jsattack", "run"],
+      "arsenal", "jsattack", "run", "gaps"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -3012,6 +3015,11 @@ def _handle_run(arg: str, console: Console) -> None:
         "subdomain-enum": bb_root / "tools" / "recon_chain.sh",
         "js-mining":      bb_root / "tools" / "recon_chain.sh",
     }
+    # jsattack handles its own pipeline for js-attack + mobile-app;
+    # it takes a hosts file from recon_chain.sh's output.
+    jsattack_bin = shutil.which("jsattack") \
+                    or str(Path.home() / ".local" / "bin" / "jsattack")
+    live_hosts = tdir / "recon" / "live-hosts.txt"
 
     def _recon_argv() -> list[str]:
         if mode == "cli":
@@ -3025,6 +3033,17 @@ def _handle_run(arg: str, console: Console) -> None:
             runner = cli_phase_runners.get(ph)
             if runner and runner.is_file():
                 return [runner.name, str(runner), handle]
+            # js-attack phase → jsattack CLI against the live-hosts
+            # file that recon_chain.sh produced. Requires recon step
+            # to have run first (which /run ensures).
+            if ph == "js-attack" and Path(jsattack_bin).is_file():
+                return ["jsattack", jsattack_bin, "recon",
+                        "-f", str(live_hosts), "--silent"]
+            if ph == "mobile-app" and Path(jsattack_bin).is_file():
+                apks = tdir / "apks.txt"
+                if apks.is_file():
+                    return ["jsattack", jsattack_bin, "mobile",
+                            "-f", str(apks)]
             # No dedicated CLI runner — fallback annotation shows
             # this in the dry-run output.
             return ["bbcli", "brain", "hunt", "--phase", ph, handle]
@@ -3052,18 +3071,34 @@ def _handle_run(arg: str, console: Console) -> None:
     plan.append(("overview",
                  ["/target", "dashboard", handle]))
 
-    console.print(f"  [accent]── /run {handle} ──[/] "
-                   f"[muted]{len(plan)} step(s) · mode={mode}"
-                   + (" · DRY-RUN" if dry else "") + "[/]")
+    # Sentinel prefixes: argv[0] is a display label, argv[1] is the
+    # real binary path, argv[2:] are the actual args. Used for shell
+    # scripts (ending in .sh) and known external runners (jsattack).
+    _RUNNER_SENTINELS = {"jsattack"}
+
+    def _is_runner(argv: list[str]) -> bool:
+        return (
+            len(argv) >= 2
+            and (argv[0].endswith(".sh") or argv[0] in _RUNNER_SENTINELS)
+        )
+
+    console.print(Padding(Panel(
+        f"[accent]/run {handle}[/] · [muted]{len(plan)} step(s) · "
+        f"mode={mode}" + (" · DRY-RUN" if dry else "") + "[/]",
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+    _plan_tbl = Table(box=None, padding=(0, 1), expand=False)
+    _plan_tbl.add_column("#", style="muted", justify="right", width=3)
+    _plan_tbl.add_column("step", style="accent", max_width=30)
+    _plan_tbl.add_column("command", style="muted", overflow="fold")
     for i, (label, argv) in enumerate(plan, start=1):
-        # For shell-script runners we stash the basename at argv[0]
-        # and the real path at argv[1] so the plan is readable.
-        if len(argv) >= 2 and argv[0].endswith(".sh"):
+        if _is_runner(argv):
             display = [argv[0]] + argv[2:]
         else:
             display = argv
         cmd = " ".join(shlex.quote(a) for a in display)
-        console.print(f"  [muted]{i:>2}. {label:24s}[/] [accent]{cmd}[/]")
+        _plan_tbl.add_row(str(i), label, cmd)
+    console.print(Padding(_plan_tbl, (0, 0, 0, 4)))
 
     if dry:
         console.print(f"\n  [muted]Dry-run — nothing executed. "
@@ -3071,66 +3106,230 @@ def _handle_run(arg: str, console: Console) -> None:
         return
 
     console.print()
+    outcomes: list[tuple[int, str, str, float, int | None]] = []
+    overall_start = time.monotonic()
     for i, (label, argv) in enumerate(plan, start=1):
-        console.print(f"  [accent]── step {i}: {label} ──[/]")
+        # Step banner — a thin Rule + label so each phase is visually
+        # separated in the transcript.
+        console.print(Padding(Rule(
+            f"[accent]step {i}/{len(plan)}[/] · [ok]{label}[/]",
+            style="muted", align="left",
+        ), (0, 0, 0, 2)))
         first = argv[0]
+        step_start = time.monotonic()
+        rc: int | None = None
+        status = "ok"
         if first.startswith("/"):
-            # Internal sift command — route through the dispatcher.
             inner_cmd = first.lstrip("/")
             inner_arg = " ".join(shlex.quote(a) for a in argv[1:])
-            _run_internal(inner_cmd, inner_arg, console)
-        elif first.endswith(".sh"):
-            # Shell-script runner: argv[0]=basename, argv[1]=path,
+            console.print(f"    [muted]→ internal[/] "
+                           f"[accent]{first} {inner_arg}[/]")
+            try:
+                _run_internal(inner_cmd, inner_arg, console)
+                rc = 0
+            except Exception as e:
+                console.print(f"    [err]internal error: "
+                               f"{type(e).__name__}: {e}[/]")
+                rc = 99
+                status = "fail"
+        elif _is_runner(argv):
+            # External runner: argv[0]=sentinel, argv[1]=path,
             # argv[2:]=real args.
             full = argv[1:]
             if not Path(full[0]).is_file():
                 console.print(f"    [err]missing: {full[0]}[/]")
-                continue
-            cmd_shown = " ".join(shlex.quote(a) for a in full)
-            console.print(f"    [muted]$[/] [accent]{cmd_shown}[/]")
-            try:
-                rc = subprocess.run(
-                    full,
-                    cwd=str(Path.home() / "claude-bug-bounty"),
-                    check=False,
-                ).returncode
-            except KeyboardInterrupt:
-                console.print(f"    [err]step {i} cancelled — "
-                               "aborting /run[/]")
-                return
-            if rc != 0:
-                console.print(f"    [muted]step {i} exited rc={rc} — "
-                               "continuing[/]")
+                rc = 127
+                status = "skip"
+            else:
+                cmd_shown = " ".join(shlex.quote(a) for a in full)
+                console.print(f"    [muted]→ {first}[/] "
+                               f"[muted]$[/] [accent]{cmd_shown}[/]")
+                try:
+                    rc = subprocess.run(
+                        full,
+                        cwd=str(Path.home() / "claude-bug-bounty"),
+                        check=False,
+                    ).returncode
+                except KeyboardInterrupt:
+                    console.print(f"    [err]step {i} cancelled — "
+                                   "aborting /run[/]")
+                    return
+                if rc not in (0, 1, 2):
+                    status = "fail"
         else:
-            # External CLI (bbcli). Need the binary.
             if first == "bbcli" and not bbcli_bin:
                 console.print(f"    [err]bbcli not on PATH — skipping "
-                               f"step {i}[/] [muted](install bbcli or "
-                               "run manually)[/]")
-                continue
-            argv0 = bbcli_bin if first == "bbcli" else first
-            full = [argv0] + argv[1:]
-            cmd_shown = " ".join(shlex.quote(a) for a in full)
-            console.print(f"    [muted]$[/] [accent]{cmd_shown}[/]")
-            try:
-                rc = subprocess.run(
-                    full,
-                    cwd=str(Path.home() / "claude-bug-bounty"),
-                    check=False,
-                ).returncode
-            except KeyboardInterrupt:
-                console.print(f"    [err]step {i} cancelled — "
-                               "aborting /run[/]")
-                return
-            except FileNotFoundError:
-                console.print(f"    [err]binary missing: {argv0}[/]")
-                continue
-            if rc != 0:
-                console.print(f"    [muted]step {i} exited rc={rc} — "
-                               "continuing[/]")
+                               f"step {i}[/]")
+                rc = 127
+                status = "skip"
+            else:
+                argv0 = bbcli_bin if first == "bbcli" else first
+                full = [argv0] + argv[1:]
+                cmd_shown = " ".join(shlex.quote(a) for a in full)
+                console.print(f"    [muted]→ {first}[/] "
+                               f"[muted]$[/] [accent]{cmd_shown}[/]")
+                try:
+                    rc = subprocess.run(
+                        full,
+                        cwd=str(Path.home() / "claude-bug-bounty"),
+                        check=False,
+                    ).returncode
+                except KeyboardInterrupt:
+                    console.print(f"    [err]step {i} cancelled — "
+                                   "aborting /run[/]")
+                    return
+                except FileNotFoundError:
+                    console.print(f"    [err]binary missing: {argv0}[/]")
+                    rc = 127
+                    status = "skip"
+                if rc is not None and rc not in (0, 1, 2):
+                    status = "fail"
+        elapsed = time.monotonic() - step_start
+        glyph = {"ok": "[ok]✓[/]", "fail": "[err]✗[/]",
+                  "skip": "[muted]·[/]"}[status]
+        console.print(f"    {glyph} [muted]step {i} · {status} · "
+                       f"{elapsed:4.1f}s"
+                       + (f" · rc={rc}" if rc not in (0, None) else "")
+                       + "[/]")
+        outcomes.append((i, label, status, elapsed, rc))
         console.print()
 
-    console.print(f"  [ok]/run {handle} complete[/]")
+    # Visual summary — mirrors /doctor's style so the shape is familiar.
+    total = time.monotonic() - overall_start
+    ok_n = sum(1 for _, _, s, _, _ in outcomes if s == "ok")
+    fail_n = sum(1 for _, _, s, _, _ in outcomes if s == "fail")
+    skip_n = sum(1 for _, _, s, _, _ in outcomes if s == "skip")
+    _sum = Table(box=None, padding=(0, 1), expand=False)
+    _sum.add_column("#", style="muted", justify="right", width=3)
+    _sum.add_column("step", style="accent", max_width=30)
+    _sum.add_column("status", width=6)
+    _sum.add_column("elapsed", style="muted", justify="right", width=8)
+    _sum.add_column("rc", style="muted", justify="right", width=4)
+    for i, lbl, s, el, rc in outcomes:
+        s_styled = {"ok": "[ok]ok[/]", "fail": "[err]fail[/]",
+                     "skip": "[muted]skip[/]"}[s]
+        _sum.add_row(str(i), lbl, s_styled, f"{el:4.1f}s",
+                      str(rc) if rc is not None else "-")
+    console.print(Padding(Panel(
+        _sum,
+        title=f"[accent]/run {handle}[/] · summary",
+        subtitle=(f"[ok]{ok_n} ok[/] · [err]{fail_n} fail[/] · "
+                   f"[muted]{skip_n} skip · total {total:4.1f}s[/]"),
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+    console.print(f"  [muted]Next: [accent]/target dashboard {handle}[/] "
+                   "[muted]· [accent]/rce probe {handle}[/] "
+                   "[muted](if OOB alive) · "
+                   "[accent]/capture {handle} …[/][/]")
+
+
+def _handle_gaps(arg: str, console: Console) -> None:
+    """/gaps — honest list of what sift CAN'T do yet.
+
+    Lives in-REPL so the catalog stays visible and operators don't
+    discover gaps by hitting them mid-hunt. Grouped by severity:
+    important (blocks a workflow), moderate (makes it slower), and
+    nit (polish).
+
+    Each row is a single-line, source-of-truth claim: the UI prints
+    this exact text verbatim, no paraphrasing, no "could potentially"
+    — same rule the report writer follows.
+    """
+    rows: list[tuple[str, str, str]] = [
+        # ---- important ----
+        ("important", "bbcli scope passthrough",
+         "`bbcli brain hunt --phase recon <h>` reports `scope=0 assets` even "
+         "after `/target lock` wrote scope/scope.json. --mode cli sidesteps "
+         "this by using recon_chain.sh; --mode ai is still affected."),
+        ("important", "no CLI runners for xss/rce/ssrf/sqli/lfi",
+         "--mode cli falls back to bbcli brain hunt (LLM) for exploit "
+         "phases without a dedicated shell runner. Marked "
+         "`(cli→ai fallback)` in the plan — not silent — but still "
+         "costs tokens. Candidates: wrap sqlmap/dalfox/XSStrike/loxs."),
+        ("important", "/run doesn't journal per-step evidence",
+         "Each step prints rc + elapsed but nothing is written to "
+         "~/.claude-bug-bounty/hunt_journal.jsonl. A failed recon won't "
+         "show up in `/journal-tail` or payout-analyst stats."),
+
+        # ---- moderate ----
+        ("moderate", "no tests for /run · /recon run · /target lock/dashboard",
+         "These handlers are UI-level and tested by hand only. A regression "
+         "wouldn't fail the suite. Add exec-plan generators as pure "
+         "functions so they're unit-testable without subprocess."),
+        ("moderate", "jsattack js-attack step requires recon_chain.sh output",
+         "The `jsattack recon -f live-hosts.txt` call presupposes "
+         "recon_chain.sh has run and written targets/<h>/recon/"
+         "live-hosts.txt. /run chains them in order so this works, but "
+         "firing `/run <h> --phases js-attack` on a bare target will skip."),
+        ("moderate", "SCOPE.md parser: non-DOMAIN asset types",
+         "scope_gate._load_scope_md parses `## In-scope → ### DOMAIN` well. "
+         "Other asset types (`### URL`, `### APPLE_STORE`, "
+         "`### GOOGLE_PLAY_APP_ID`) parse too but only hosts in them get "
+         "verdicts. Mobile store IDs are ignored by /scope check."),
+        ("moderate", "mobile-app phase: no apks.txt bootstrap",
+         "/run with --phases mobile-app requires targets/<h>/apks.txt to "
+         "already list APK URLs. No command populates it from the scope "
+         "yet; manual seed only."),
+        ("moderate", "`/health` in /doctor footer isn't a command",
+         "Several /doctor rows reference `/health` as a next step but "
+         "no handler exists. Either wire it (shortcut for /doctor + "
+         "/tools) or drop the reference."),
+
+        # ---- nit ----
+        ("nit", "/run output not captured",
+         "Subprocess output streams straight to the TTY. The /run summary "
+         "table lists rc + elapsed but not a tail of what each step "
+         "printed. A `--log <file>` or auto-tee would help retrospectives."),
+        ("nit", "pre-hunt gate triggers on casual 'recon' keyword",
+         "bbcli-repo hook (~/claude-bug-bounty/hooks/pre_hunt_gate.py) "
+         "regex-matches 'recon' or 'research' anywhere in the user "
+         "prompt, including conversational use. One-line regex fix in "
+         "that repo — not sift-side."),
+        ("nit", "arsenal-ng, jsattack doctor rows: no --version in parallel",
+         "Both version probes run serially with 2s timeout each in /doctor. "
+         "On a slow system that's up to 4s added to a /doctor run."),
+    ]
+
+    # Filter by severity if arg given.
+    wanted = arg.strip().lower()
+    if wanted in ("important", "moderate", "nit"):
+        rows = [r for r in rows if r[0] == wanted]
+    elif wanted and wanted not in ("", "all"):
+        console.print(f"  [err]Unknown severity: {wanted!r}[/] "
+                       f"[muted](important · moderate · nit · all)[/]")
+        return
+
+    buckets: dict[str, list[tuple[str, str]]] = {}
+    for sev, name, body in rows:
+        buckets.setdefault(sev, []).append((name, body))
+
+    counts = {sev: len(v) for sev, v in buckets.items()}
+    header = (
+        f"[err]{counts.get('important', 0)} important[/] · "
+        f"[muted]{counts.get('moderate', 0)} moderate · "
+        f"{counts.get('nit', 0)} nit[/]"
+    )
+    console.print(Padding(Panel(
+        f"[accent]open gaps[/] · {header}",
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+
+    _SEV_COLOR = {"important": "err", "moderate": "accent", "nit": "muted"}
+    for sev in ("important", "moderate", "nit"):
+        if sev not in buckets:
+            continue
+        t = Table(box=None, padding=(0, 1), expand=True, show_header=False)
+        t.add_column("name", style=_SEV_COLOR[sev], max_width=36,
+                      overflow="fold")
+        t.add_column("detail", style="muted", overflow="fold")
+        for name, body in buckets[sev]:
+            t.add_row(name, body)
+        console.print(Padding(Rule(f"[{_SEV_COLOR[sev]}]{sev}[/]",
+                                     style="muted", align="left"),
+                                (0, 0, 0, 2)))
+        console.print(Padding(t, (0, 0, 0, 4)))
+    console.print(f"  [muted]Filter: /gaps important · /gaps moderate · "
+                   "/gaps nit[/]")
 
 
 def _run_internal(cmd: str, arg: str, console: Console) -> None:
@@ -5099,6 +5298,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_jsattack(arg, console)
     elif cmd == "run":
         _handle_run(arg, console)
+    elif cmd == "gaps":
+        _handle_gaps(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

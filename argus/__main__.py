@@ -59,6 +59,9 @@ COMMANDS = {
     "jsattack": "kdairatchi's jsattack 2.1+ CLI — JS hunting pipeline: /jsattack all -u <target> · recon · analyze · libs · sourcemaps · secrets · sinks · postmsg · probe · mobile · chain <report.json> · validate · triage · diff · gori",
     "run": "full-workflow ONE-LINER: /run <handle> [--phases a,b,c] [--mode cli|ai] [--dry-run] — chains lock → recon → triage → classify → <phases> → dashboard. DEFAULT --mode cli: pure tooling, no LLM (runs ~/claude-bug-bounty/tools/recon_chain.sh + jsattack for js-attack). --mode ai routes through bbcli brain hunt (LLM). Scope-gated at step 1. Visual output: plan panel, step rules, per-step elapsed+rc, summary table.",
     "gaps": "honest list of what sift CAN'T do yet, grouped by severity: /gaps · /gaps important · /gaps moderate · /gaps nit. Each row is a verbatim single-line claim — no paraphrasing, no 'could potentially'.",
+    "fingerprint": "tech fingerprint + campaign suggestions: /fingerprint <handle> [--suggest-phases]. Reads recon_chain.sh output (tech.json, headers.txt, live-hosts.txt), matches against a tech → phase table (GraphQL/Jenkins/WordPress/Laravel/Node/AWS/OAuth/etc), prints matched signals + campaign bundles + severity floor. --suggest-phases prints a one-line /run --phases call.",
+    "oneliners": "proven bug-bounty one-liners for manual probing, grouped by phase: /oneliners · /oneliners <phase> · /oneliners <query>. Placeholders: <TARGET>, <APEX>, <FILE>. Not what /run dispatches — these are copy-paste recipes curated from PortSwigger, hakluke, tomnomnom, Assetnote, kdairatchi's own wins.",
+    "multi": "multi-target /run wrapper for 'a couple named targets at a time' campaigns: /multi <h1> [<h2> ...] [--phases a,b,c] [--mode cli|ai] [--dry-run] [--auto]. --auto picks per-handle phases from /fingerprint.",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -130,7 +133,8 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
     ("Both modes · hunt cycle",
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
-      "arsenal", "jsattack", "run", "gaps"],
+      "arsenal", "jsattack", "run", "gaps", "fingerprint", "oneliners",
+      "multi"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -3195,56 +3199,61 @@ def _handle_gaps(arg: str, console: Console) -> None:
     rows: list[tuple[str, str, str]] = [
         # ---- important ----
         ("important", "bbcli scope passthrough",
-         "`bbcli brain hunt --phase recon <h>` reports `scope=0 assets` even "
-         "after `/target lock` wrote scope/scope.json. --mode cli sidesteps "
-         "this by using recon_chain.sh; --mode ai is still affected."),
-        ("important", "no CLI runners for xss/rce/ssrf/sqli/lfi",
-         "--mode cli falls back to bbcli brain hunt (LLM) for exploit "
-         "phases without a dedicated shell runner. Marked "
-         "`(cli→ai fallback)` in the plan — not silent — but still "
-         "costs tokens. Candidates: wrap sqlmap/dalfox/XSStrike/loxs."),
-        ("important", "/run doesn't journal per-step evidence",
-         "Each step prints rc + elapsed but nothing is written to "
-         "~/.claude-bug-bounty/hunt_journal.jsonl. A failed recon won't "
-         "show up in `/journal-tail` or payout-analyst stats."),
+         "`bbcli brain hunt --phase recon <h>` reports `scope=0 assets` "
+         "even after `/target lock` wrote scope/scope.json. --mode cli "
+         "sidesteps this entirely via recon_chain.sh + direct binaries; "
+         "--mode ai is still affected. Fix lives in the bbcli repo."),
 
         # ---- moderate ----
-        ("moderate", "no tests for /run · /recon run · /target lock/dashboard",
-         "These handlers are UI-level and tested by hand only. A regression "
-         "wouldn't fail the suite. Add exec-plan generators as pure "
-         "functions so they're unit-testable without subprocess."),
-        ("moderate", "jsattack js-attack step requires recon_chain.sh output",
-         "The `jsattack recon -f live-hosts.txt` call presupposes "
-         "recon_chain.sh has run and written targets/<h>/recon/"
-         "live-hosts.txt. /run chains them in order so this works, but "
-         "firing `/run <h> --phases js-attack` on a bare target will skip."),
-        ("moderate", "SCOPE.md parser: non-DOMAIN asset types",
-         "scope_gate._load_scope_md parses `## In-scope → ### DOMAIN` well. "
-         "Other asset types (`### URL`, `### APPLE_STORE`, "
-         "`### GOOGLE_PLAY_APP_ID`) parse too but only hosts in them get "
-         "verdicts. Mobile store IDs are ignored by /scope check."),
         ("moderate", "mobile-app phase: no apks.txt bootstrap",
-         "/run with --phases mobile-app requires targets/<h>/apks.txt to "
-         "already list APK URLs. No command populates it from the scope "
-         "yet; manual seed only."),
+         "/run --phases mobile-app requires targets/<h>/apks.txt pre-"
+         "seeded. No command yet reads Google Play / App Store IDs out "
+         "of SCOPE.md's mobile buckets and populates apks.txt."),
+        ("moderate", "SCOPE.md parser: non-DOMAIN asset types ignored",
+         "scope_gate._load_scope_md parses `### DOMAIN` well. Other "
+         "asset types (`### URL`, `### APPLE_STORE`, `### GOOGLE_PLAY_"
+         "APP_ID`) parse but only host-shaped entries get verdicts. "
+         "Mobile store IDs are silently skipped by /scope check."),
+        ("moderate", "xss runner: rscan takes ONE *.<apex> at a time",
+         "rscan has no -l hosts-file flag, so cli mode runs it against "
+         "a single apex derived from scope.json's first in-scope entry. "
+         "For multi-brand programs (e.g. zebra_vdp has 55 in-scope), "
+         "the operator must loop manually for the rest."),
+        ("moderate", "sqli runner: urls-params.txt dependency",
+         "sqlmap -m /recon/urls-params.txt means recon_chain.sh must "
+         "have populated that file first. /run chains them so this "
+         "works end-to-end, but /run <h> --phases sqli alone on a "
+         "bare target will scan nothing and exit clean."),
+        ("moderate", "ffuf http-fuzz runner still templated",
+         "ffuf needs a URL target. The cli runner outputs "
+         "`-u FUZZ://REPLACE-WITH-HOST/FUZZ` as a placeholder; exec "
+         "won't resolve that to something useful. Needs a live-hosts "
+         "loop, or should be marked as advisory-only in cli mode."),
         ("moderate", "`/health` in /doctor footer isn't a command",
          "Several /doctor rows reference `/health` as a next step but "
          "no handler exists. Either wire it (shortcut for /doctor + "
          "/tools) or drop the reference."),
 
         # ---- nit ----
-        ("nit", "/run output not captured",
-         "Subprocess output streams straight to the TTY. The /run summary "
-         "table lists rc + elapsed but not a tail of what each step "
-         "printed. A `--log <file>` or auto-tee would help retrospectives."),
+        ("nit", "/run output not captured — only rc + elapsed journaled",
+         "Subprocess output streams straight to the TTY. A `--log "
+         "<file>` or auto-tee under targets/<h>/findings/run-logs/"
+         "<step>.log would help retrospectives see WHAT a tool "
+         "produced beyond the summary row."),
         ("nit", "pre-hunt gate triggers on casual 'recon' keyword",
          "bbcli-repo hook (~/claude-bug-bounty/hooks/pre_hunt_gate.py) "
          "regex-matches 'recon' or 'research' anywhere in the user "
-         "prompt, including conversational use. One-line regex fix in "
-         "that repo — not sift-side."),
-        ("nit", "arsenal-ng, jsattack doctor rows: no --version in parallel",
-         "Both version probes run serially with 2s timeout each in /doctor. "
-         "On a slow system that's up to 4s added to a /doctor run."),
+         "prompt, including this conversation's casual mentions. "
+         "One-line regex fix in that repo — not sift-side."),
+        ("nit", "arsenal-ng, jsattack doctor rows: version probes serial",
+         "Both version probes run serially with 2s timeout each in "
+         "/doctor. On a slow system that's up to 4s added to a "
+         "/doctor run. ThreadPoolExecutor would parallelize cheaply."),
+        ("nit", "cve-match + ssrf + lfi + cors: same nuclei binary",
+         "Four phases dispatch the same nuclei with different -tags. "
+         "Not wrong, but running /run <h> --phases ssrf,lfi,cve-match,"
+         "cors-misconfig will boot nuclei four times. A combined "
+         "-tags call would be ~4x faster."),
     ]
 
     # Filter by severity if arg given.
@@ -3289,6 +3298,287 @@ def _handle_gaps(arg: str, console: Console) -> None:
                    "/gaps nit[/]")
 
 
+def _handle_fingerprint(arg: str, console: Console) -> None:
+    """/fingerprint <handle> [--suggest-phases]
+
+    Read whatever recon_chain.sh already wrote (tech.json, headers.txt,
+    live-hosts.txt) and map detected tech to the hunt phases that
+    actually matter. The alternative is picking phases by gut — this
+    makes selection data-driven.
+
+    --suggest-phases prints a single `/run <h> --phases a,b,c` line
+    that the operator can copy-paste to drive the whole campaign off
+    the fingerprint. Phases from all triggered suggestions are
+    deduped while preserving order.
+    """
+    import shlex
+    from argus import fingerprint as fp_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /fingerprint <handle> "
+                       "[--suggest-phases][/]")
+        return
+    handle = tokens[0].strip().lower()
+    suggest = "--suggest-phases" in tokens[1:]
+
+    r = fp_mod.fingerprint(handle)
+    sources_line = " · ".join(
+        f"[{'ok' if present else 'muted'}]{name}[/]"
+        for name, present in r.sources_present.items()
+    )
+    console.print(Padding(Panel(
+        f"[accent]/fingerprint {handle}[/] · {sources_line}",
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+
+    if r.is_empty:
+        console.print(f"  [muted]No recon evidence found for {handle}. "
+                       f"Run [accent]/recon run {handle}[/] [muted]first "
+                       "to populate recon/tech.json + headers.txt.[/]")
+        return
+
+    # Signals table
+    sig_tbl = Table(box=None, padding=(0, 1), expand=False)
+    sig_tbl.add_column("tech", style="accent", max_width=36)
+    sig_tbl.add_column("source", style="muted", max_width=14)
+    sig_tbl.add_column("evidence", style="muted", overflow="fold")
+    for s in r.signals[:40]:
+        sig_tbl.add_row(s.name, s.source, s.evidence or "-")
+    console.print(Padding(Rule(f"[accent]{len(r.signals)} signal(s)[/]",
+                                  style="muted", align="left"),
+                             (0, 0, 0, 2)))
+    console.print(Padding(sig_tbl, (0, 0, 0, 4)))
+    if len(r.signals) > 40:
+        console.print(f"    [muted]+ {len(r.signals) - 40} more[/]")
+
+    if not r.suggestions:
+        console.print(f"  [muted]No campaign matched these signals. "
+                       "Nothing to recommend — proceed with generic "
+                       "/run flow.[/]")
+        return
+
+    # Campaign table
+    cam_tbl = Table(box=None, padding=(0, 1), expand=True)
+    cam_tbl.add_column("trigger", style="accent", max_width=24)
+    cam_tbl.add_column("phases", style="ok", max_width=40,
+                        overflow="fold")
+    cam_tbl.add_column("severity floor", style="muted",
+                        max_width=12)
+    cam_tbl.add_column("rationale", style="muted", overflow="fold")
+    for s in r.suggestions:
+        cam_tbl.add_row(s.trigger, ", ".join(s.phases),
+                         s.severity_floor, s.rationale)
+    console.print(Padding(Rule(
+        f"[accent]{len(r.suggestions)} campaign suggestion(s)[/]",
+        style="muted", align="left"), (0, 0, 0, 2)))
+    console.print(Padding(cam_tbl, (0, 0, 0, 4)))
+
+    if suggest:
+        # Union of all phases from suggestions, dedup-preserving order.
+        seen: set[str] = set()
+        phases: list[str] = []
+        for s in r.suggestions:
+            for p in s.phases:
+                if p not in seen:
+                    seen.add(p)
+                    phases.append(p)
+        console.print()
+        console.print(f"  [muted]Suggested one-liner:[/]")
+        console.print(f"  [accent]/run {handle} --phases "
+                       f"{','.join(phases)}[/]")
+
+
+def _handle_oneliners(arg: str, console: Console) -> None:
+    """/oneliners [phase|query]
+
+    Curated bb one-liners grouped by phase, for manual probing when
+    /run's automated chain is done. Not what sift dispatches —
+    these are copy-paste recipes.
+
+    With no arg: lists every phase's entries.
+    With a phase name: only that phase's entries.
+    With a free-text query: substring match over phase/purpose/cmd.
+    """
+    from argus import oneliners as ol_mod
+
+    q = arg.strip()
+    if q:
+        hits = ol_mod.search(q)
+        if not hits:
+            console.print(f"  [muted]No oneliners matched "
+                           f"{q!r}[/]")
+            return
+        grouped: dict[str, list] = {}
+        for e in hits:
+            grouped.setdefault(e.phase, []).append(e)
+    else:
+        grouped = ol_mod.by_phase()
+
+    total = sum(len(v) for v in grouped.values())
+    console.print(Padding(Panel(
+        f"[accent]oneliners[/] · [muted]{total} recipe(s) across "
+        f"{len(grouped)} phase(s)[/]"
+        + (f" · [muted]query: {q!r}[/]" if q else ""),
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+
+    for phase in sorted(grouped):
+        console.print(Padding(Rule(f"[accent]{phase}[/]",
+                                      style="muted", align="left"),
+                                 (0, 0, 0, 2)))
+        for e in grouped[phase]:
+            console.print(f"    [ok]•[/] [muted]{e.purpose}[/]")
+            console.print(f"      [accent]{e.command}[/]")
+    console.print(f"\n  [muted]Filter: /oneliners <phase>  ·  "
+                   "/oneliners <query>  ·  placeholders: <TARGET>, "
+                   "<APEX>, <FILE>[/]")
+
+
+def _handle_multi(arg: str, console: Console) -> None:
+    """/multi <handle1> [<handle2> ...] [--phases a,b,c]
+             [--mode cli|ai] [--dry-run] [--auto]
+
+    Multi-target /run wrapper. Lets the operator work a couple of
+    targets in sequence per their rule:
+      "Keeps scope tight: a couple named targets at a time".
+
+    (Named /multi because sift's older /campaign already does
+    per-class campaign save. This one is the multi-handle driver.)
+
+    With --auto, fingerprints each handle first and uses the
+    detected campaign's phases automatically — no --phases needed
+    on the command line. Otherwise --phases applies to every
+    handle (same list for each).
+    """
+    import shlex
+    from argus import fingerprint as fp_mod
+    from argus import targets as targets_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print(
+            "  [err]Usage: /multi <h1> [<h2> ...] "
+            "[--phases a,b,c] [--mode cli|ai] [--dry-run] [--auto][/]\n"
+            "  [muted]--auto: pick phases per handle from "
+            "/fingerprint. --phases: same list for every handle.[/]"
+        )
+        return
+
+    handles: list[str] = []
+    phases_csv = ""
+    mode = "cli"
+    dry = False
+    auto = False
+    i = 0
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--phases" and i + 1 < len(tokens):
+            phases_csv = tokens[i + 1]
+            i += 2
+        elif t == "--mode" and i + 1 < len(tokens):
+            mode = tokens[i + 1].lower()
+            i += 2
+        elif t == "--dry-run":
+            dry = True
+            i += 1
+        elif t == "--auto":
+            auto = True
+            i += 1
+        elif t.startswith("--"):
+            console.print(f"  [err]Unknown flag: {t}[/]")
+            return
+        else:
+            handles.append(t.strip().lower())
+            i += 1
+
+    if not handles:
+        console.print("  [err]At least one handle required[/]")
+        return
+
+    # If --auto, fingerprint each handle and pick phases. The CSV
+    # argument is ignored in auto mode (but we warn).
+    if auto and phases_csv:
+        console.print("  [muted]--auto overrides --phases; ignoring "
+                       "--phases value.[/]")
+
+    plans: list[tuple[str, list[str]]] = []  # (handle, phases)
+    missing_recon: list[str] = []
+    for h in handles:
+        tdir = targets_mod.TARGETS_ROOT / h
+        if not tdir.is_dir():
+            console.print(f"  [err]No target at {tdir} — skip {h}[/]")
+            continue
+        if auto:
+            r = fp_mod.fingerprint(h)
+            if r.is_empty:
+                missing_recon.append(h)
+                plans.append((h, []))
+                continue
+            seen: set[str] = set()
+            picked: list[str] = []
+            for s in r.suggestions:
+                for p in s.phases:
+                    if p not in seen:
+                        seen.add(p)
+                        picked.append(p)
+            plans.append((h, picked))
+        else:
+            phases = [p.strip() for p in phases_csv.split(",")
+                       if p.strip()]
+            plans.append((h, phases))
+
+    # Plan preview
+    preview = Table(box=None, padding=(0, 1), expand=True)
+    preview.add_column("#", style="muted", justify="right", width=3)
+    preview.add_column("handle", style="accent", max_width=20)
+    preview.add_column("phases", style="ok", overflow="fold")
+    preview.add_column("note", style="muted", max_width=20)
+    for i, (h, phases) in enumerate(plans, start=1):
+        note = ""
+        if auto and h in missing_recon:
+            note = "no recon yet"
+        elif not phases:
+            note = "no phases"
+        preview.add_row(str(i), h,
+                         ", ".join(phases) if phases else "—",
+                         note)
+    console.print(Padding(Panel(
+        f"[accent]/multi[/] · [muted]{len(plans)} handle(s) · "
+        f"mode={mode}" + (" · auto" if auto else "")
+        + (" · DRY-RUN" if dry else "") + "[/]",
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+    console.print(Padding(preview, (0, 0, 0, 4)))
+
+    if dry:
+        console.print(f"\n  [muted]Dry-run — nothing executed. Drop "
+                       "--dry-run to fire /run per handle.[/]")
+        return
+
+    if missing_recon and auto:
+        console.print(f"\n  [muted]Note: {len(missing_recon)} handle(s) "
+                       "have no recon yet — they'll still run through "
+                       "/target lock + /recon run (phase list empty).[/]")
+
+    # Execute /run per handle in sequence.
+    for h, phases in plans:
+        console.print()
+        inner_arg = h
+        if phases:
+            inner_arg += f" --phases {','.join(phases)}"
+        inner_arg += f" --mode {mode}"
+        _run_internal("run", inner_arg, console)
+
+
 def _run_internal(cmd: str, arg: str, console: Console) -> None:
     """Dispatch a sift internal command by name. Thin shim used by
     /run's chain so each step prints its own output in-line."""
@@ -3300,6 +3590,10 @@ def _run_internal(cmd: str, arg: str, console: Console) -> None:
         _handle_rce(arg, console)
     elif cmd == "scope":
         _handle_scope(arg, console)
+    elif cmd == "run":
+        _handle_run(arg, console)
+    elif cmd == "fingerprint":
+        _handle_fingerprint(arg, console)
     else:
         console.print(f"  [err]/run: unknown internal command /{cmd}[/]")
 
@@ -5257,6 +5551,12 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_run(arg, console)
     elif cmd == "gaps":
         _handle_gaps(arg, console)
+    elif cmd == "fingerprint":
+        _handle_fingerprint(arg, console)
+    elif cmd == "oneliners":
+        _handle_oneliners(arg, console)
+    elif cmd == "multi":
+        _handle_multi(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

@@ -63,7 +63,7 @@ COMMANDS = {
     "scope": "scope ops: /scope <handle> · /scope diff <handle> · /scope snapshot <handle>",
     "intel": "pre-hunt intel surface: /intel <target> [vuln-class]  (bbcli intel + SearXNG CVE follow-up)",
     "dedup": "check a lead against the reports DB: /dedup <handle> [--vuln-class vc]  (passthrough to bbcli)",
-    "chain": "chain candidates from a proven finding: /chain <handle> <finding>  (passthrough to bbcli)",
+    "chain": "chain candidates from a proven finding: /chain <handle> <finding>  (bbcli passthrough) · /chain plan <handle> --from <vuln_class>  (sift planner — cites journal, reports, recon pivot)",
     "replay": "replay a captured request: /replay <request-id>  (passthrough to bbcli)",
     "retest": "re-run a validated finding against the live target: /retest <finding>  (passthrough to bbcli)",
     "lab": "list, inspect, launch, or stop local lab environments: /lab  ·  /lab <name>  ·  /lab run <name> [--dry-run]  ·  /lab stop <name>  (safe-entry allowlist)",
@@ -1664,6 +1664,86 @@ def _handle_cvss(arg: str, console: Console) -> None:
     console.print(f"  [muted]vector:[/] [accent]{r.vector}[/]")
     console.print(f"  [muted]score:[/]  [{sev_color}]{r.base_score}[/]  [{sev_color}]{r.severity}[/]")
     console.print(f"  [muted]impact: {r.impact}  ·  exploitability: {r.exploitability}[/]")
+
+
+def _handle_chain_plan(arg: str, agent: "Agent", console: Console) -> None:
+    """/chain plan <handle> --from <vuln_class> [--dry-run]
+
+    Chain planner — gathers four pieces of real state (prior findings,
+    prior reports, recon pivot, scope) and hands a chain-plan prompt to
+    the model. Not a generic ladder; every hop must cite a specific
+    input.
+    """
+    import shlex
+    from argus import chain as chain_mod
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if len(tokens) < 1:
+        console.print("  [err]Usage: /chain plan <handle> --from <vuln_class> "
+                       "[--dry-run][/]")
+        return
+
+    handle = tokens[0]
+    from_class = ""
+    dry_run = False
+    i = 1
+    while i < len(tokens):
+        t = tokens[i]
+        if t == "--from" and i + 1 < len(tokens):
+            from_class = tokens[i + 1]; i += 2; continue
+        if t == "--dry-run":
+            dry_run = True; i += 1; continue
+        console.print(f"  [err]Unknown /chain plan flag: {t}[/]")
+        return
+    if not from_class:
+        console.print("  [err]--from <vuln_class> is required "
+                       "(e.g. --from rce, --from ssrf, --from auth-bypass)[/]")
+        return
+
+    try:
+        inputs = chain_mod.plan_inputs(handle, from_class)
+    except ValueError as e:
+        console.print(f"  [err]{e}[/]")
+        return
+    console.print(f"  [ok]Chain inputs gathered[/] "
+                   f"[muted]— {inputs.summary_line}[/]")
+
+    # Show a quick inventory so the operator sees what the model will
+    # reason over.
+    if inputs.prior_reports:
+        prior_classes = sorted({
+            str(r.get("vuln_class", "") or "").lower()
+            for r in inputs.prior_reports if r.get("vuln_class")
+        })
+        console.print(f"  [muted]Prior report classes:[/] "
+                       f"[accent]{', '.join(prior_classes) or '(unclassed)'}[/]")
+    else:
+        console.print("  [muted]No prior reports — fresh ground.[/]")
+    if inputs.pivot_candidates:
+        pivot_classes = [c["class"] for c in inputs.pivot_candidates]
+        console.print(f"  [muted]Pivot candidates:[/] "
+                       f"[accent]{', '.join(pivot_classes)}[/]")
+
+    prompt = chain_mod.render_plan_prompt(inputs)
+    if dry_run:
+        console.print(f"  [muted]--dry-run · {len(prompt):,} char prompt:[/]")
+        for line in prompt.splitlines():
+            console.print(f"  [muted]│[/] {line}")
+        return
+    if agent.mode != "ai":
+        console.print("  [err]/chain plan needs ai mode. "
+                       "Switch with [accent]/mode ai[/].[/]")
+        return
+    console.print(f"  [ok]Running chain plan[/] "
+                   f"[muted]({len(prompt):,} chars, cited inputs: "
+                   f"{len(inputs.journal_findings)} journal, "
+                   f"{len(inputs.prior_reports)} reports, "
+                   f"{len(inputs.pivot_candidates)} pivot)[/]")
+    run_turn(agent, prompt, agent.ui, console)
 
 
 def _handle_phases(arg: str, console: Console) -> None:
@@ -3701,6 +3781,9 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_phases(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
+    elif cmd == "chain" and arg.strip().startswith("plan"):
+        # /chain plan <handle> --from <vc> — sift-local planner, not bbcli.
+        _handle_chain_plan(arg[len("plan"):].strip(), agent, console)
     elif cmd in ("dedup", "chain", "replay", "retest"):
         _handle_bbcli_passthrough(cmd, arg, console)
     elif cmd == "lab":

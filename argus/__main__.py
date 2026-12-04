@@ -55,13 +55,13 @@ COMMANDS = {
     "fzf": "interactive picker (requires fzf): /fzf target | prompt | phase  — pipes the matching list through fzf and runs the deep view on the selection",
     "rce": "classify gf-rce URLs by sub-class: /rce classify <handle> [--probes]  ·  /rce probe <url>  — cgi-cmd-inj / server-eval / command-injection / deserialization / template-inject / ssrf-adjacent, probes substitute a live /oob payload",
     "tools": "two inventories: /tools  (~/tools grouped by phase)  ·  /tools --phase <name>  ·  /tools --unmapped  ·  /tools --bbcli  (~/claude-bug-bounty/tools grouped by function tag — platform-h1, programs-db, scope-mgmt, reports, intel, …)  ·  /tools --bbcli --tag <name>  ·  /tools --bbcli --grep <substring>",
-    "arsenal": "launch arsenal-ng (Orange-Cyberdefense 200+ pentest cheat-sheets, Go TUI): /arsenal  ·  /arsenal --search <query>  ·  /arsenal --category <cat>  ·  /arsenal --where  — TTY passthrough; TUI injects selected cheat into parent terminal",
     "jsattack": "kdairatchi's jsattack 2.1+ CLI — JS hunting pipeline: /jsattack all -u <target> · recon · analyze · libs · sourcemaps · secrets · sinks · postmsg · probe · mobile · chain <report.json> · validate · triage · diff · gori",
-    "run": "full-workflow ONE-LINER: /run <handle> [--phases a,b,c] [--mode cli|ai] [--dry-run] — chains lock → recon → triage → classify → <phases> → dashboard. DEFAULT --mode cli: pure tooling, no LLM (runs ~/claude-bug-bounty/tools/recon_chain.sh + jsattack for js-attack). --mode ai routes through bbcli brain hunt (LLM). Scope-gated at step 1. Visual output: plan panel, step rules, per-step elapsed+rc, summary table.",
+    "run": "full workflow: /run <handle>  (SMART — auto-picks phases from /fingerprint). Override: --phases a,b,c. Switch LLM in: --mode ai. Preview: --dry-run. Pure tooling by default — no LLM for recon/xss/rce/sqli/ssrf/lfi/cve-match/takeover/cors/cloud-bucket/js-attack.",
     "gaps": "honest list of what sift CAN'T do yet, grouped by severity: /gaps · /gaps important · /gaps moderate · /gaps nit. Each row is a verbatim single-line claim — no paraphrasing, no 'could potentially'.",
-    "fingerprint": "tech fingerprint + campaign suggestions: /fingerprint <handle> [--suggest-phases]. Reads recon_chain.sh output (tech.json, headers.txt, live-hosts.txt), matches against a tech → phase table (GraphQL/Jenkins/WordPress/Laravel/Node/AWS/OAuth/etc), prints matched signals + campaign bundles + severity floor. --suggest-phases prints a one-line /run --phases call.",
-    "oneliners": "proven bug-bounty one-liners for manual probing, grouped by phase: /oneliners · /oneliners <phase> · /oneliners <query>. Placeholders: <TARGET>, <APEX>, <FILE>. Not what /run dispatches — these are copy-paste recipes curated from PortSwigger, hakluke, tomnomnom, Assetnote, kdairatchi's own wins.",
-    "multi": "multi-target /run wrapper for 'a couple named targets at a time' campaigns: /multi <h1> [<h2> ...] [--phases a,b,c] [--mode cli|ai] [--dry-run] [--auto]. --auto picks per-handle phases from /fingerprint.",
+    "fingerprint": "tech fingerprint + campaign picker: /fingerprint <handle>. Reads recon output, matches against the tech→phase table (GraphQL/Jenkins/WordPress/Laravel/Node/AWS/OAuth/etc), prints signals + campaigns + a ready-to-paste /run line.",
+    "oneliners": "proven bb one-liners: /oneliners · /oneliners <phase> · /oneliners show <id> [<handle>]  (render with target paths substituted) · /oneliners run <id> <handle> --exec  (render + execute in shell). IDs like 'xss/2' are stable across sessions.",
+    "multi": "multi-target /run — SMART defaults: /multi <h1> <h2> ...  (auto-picks phases per handle via /fingerprint). Override with --phases or --no-auto. Flags: --mode cli|ai, --dry-run.",
+    "arsenal": "arsenal: /arsenal  (launch Go TUI, 200+ cheats, auto-paste selected)  ·  /arsenal html  (open local 310KB field manual in browser)  ·  /arsenal --search <q>  ·  /arsenal --category <c>  ·  /arsenal --where",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
     "cron": "schedule argus pilots via CronLord: /cron <handle> <sched> · /cron maintenance · /cron list · /cron run <id> · /cron delete <id> · /cron health",
@@ -1911,6 +1911,43 @@ def _handle_arsenal(arg: str, console: Console) -> None:
         console.print(f"  [accent]{bin_path}[/]")
         return
 
+    # /arsenal html | page | docs — open the local 310KB field manual
+    # at ~/claude-bug-bounty/tools/arsenal-upgraded.html via xdg-open
+    # (WSL has it wired to Windows default browser). Falls back to
+    # wslview / start if xdg-open is missing. The HTML has the full
+    # cheatsheets + search + categories offline — useful when the Go
+    # TUI is awkward (SSH session, screen recording, pasting into a
+    # browser-based note-taker).
+    if tokens and tokens[0] in ("html", "page", "docs", "manual"):
+        pages = [
+            Path.home() / "claude-bug-bounty" / "tools" /
+                "arsenal-upgraded.html",
+            Path.home() / "claude-bug-bounty" / "arsenal.html",
+        ]
+        page = next((p for p in pages if p.is_file()), None)
+        if not page:
+            console.print("  [err]No arsenal field manual HTML found[/] "
+                           "[muted](expected at ~/claude-bug-bounty/"
+                           "tools/arsenal-upgraded.html)[/]")
+            return
+        opener = (shutil.which("xdg-open") or shutil.which("wslview")
+                   or shutil.which("open"))
+        if not opener:
+            console.print(f"  [accent]{page}[/] "
+                           "[muted](no xdg-open/wslview/open; copy the "
+                           "path into a browser)[/]")
+            return
+        try:
+            subprocess.Popen([opener, str(page)],
+                              stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL,
+                              start_new_session=True)
+            console.print(f"  [ok]Opened[/] [accent]{page.name}[/] "
+                           f"[muted]({page})[/]")
+        except OSError as e:
+            console.print(f"  [err]Failed to open: {e}[/]")
+        return
+
     argv = [bin_path]
     i = 0
     while i < len(tokens):
@@ -2974,10 +3011,12 @@ def _handle_run(arg: str, console: Console) -> None:
     phases_arg: list[str] = []
     dry = False
     mode = "cli"
+    explicit_phases = False
     i = 1
     while i < len(tokens):
         if tokens[i] == "--phases" and i + 1 < len(tokens):
             phases_arg = [p.strip() for p in tokens[i + 1].split(",") if p.strip()]
+            explicit_phases = True
             i += 2
         elif tokens[i] == "--mode" and i + 1 < len(tokens):
             m = tokens[i + 1].lower()
@@ -2993,19 +3032,48 @@ def _handle_run(arg: str, console: Console) -> None:
             console.print(f"  [err]Unknown flag: {tokens[i]}[/]")
             return
 
+    tdir = targets_mod.TARGETS_ROOT / handle
+    if not tdir.is_dir():
+        console.print(f"  [err]No target at {tdir}[/] "
+                       f"[muted](run [accent]/target add {handle}[/] "
+                       "[muted]first)[/]")
+        return
+
+    # Auto-fingerprint when --phases wasn't given. Smart default:
+    # the operator rarely knows the exact phase list before seeing
+    # the fingerprint anyway — pick it for them from scope + recon.
+    # They can still override with --phases, or /run <h> --phases
+    # with an empty list to force nothing.
+    if not explicit_phases:
+        from argus import fingerprint as fp_mod
+        fp = fp_mod.fingerprint(handle)
+        if fp.suggestions:
+            seen: set[str] = set()
+            auto: list[str] = []
+            for s in fp.suggestions:
+                for p in s.phases:
+                    if p not in seen:
+                        seen.add(p)
+                        auto.append(p)
+            phases_arg = auto
+            console.print(f"  [muted]auto-phase ({len(fp.suggestions)} "
+                           f"campaign{'s' if len(fp.suggestions) != 1 else ''} "
+                           f"matched):[/] [accent]{','.join(phases_arg)}[/]")
+        elif not fp.is_empty:
+            console.print(f"  [muted]fingerprint has signals but no "
+                           "campaign matched; running base pipeline "
+                           "only. Use [accent]--phases[/] [muted]to "
+                           "override.[/]")
+        # If recon isn't done yet, auto picks nothing and the plan
+        # is just lock → recon → triage → classify → dashboard.
+        # Operator re-runs after recon to get full auto-selection.
+
     # Validate requested phases against the catalog.
     catalog = {p.name for p in phases_mod.PHASES}
     bad = [p for p in phases_arg if p not in catalog]
     if bad:
         console.print(f"  [err]Unknown phase(s): {', '.join(bad)}[/] "
                        f"[muted](see /phases)[/]")
-        return
-
-    tdir = targets_mod.TARGETS_ROOT / handle
-    if not tdir.is_dir():
-        console.print(f"  [err]No target at {tdir}[/] "
-                       f"[muted](run [accent]/target add {handle}[/] "
-                       "[muted]first)[/]")
         return
 
     bbcli_bin = shutil.which("bbcli")
@@ -3299,17 +3367,15 @@ def _handle_gaps(arg: str, console: Console) -> None:
 
 
 def _handle_fingerprint(arg: str, console: Console) -> None:
-    """/fingerprint <handle> [--suggest-phases]
+    """/fingerprint <handle>
 
     Read whatever recon_chain.sh already wrote (tech.json, headers.txt,
     live-hosts.txt) and map detected tech to the hunt phases that
-    actually matter. The alternative is picking phases by gut — this
-    makes selection data-driven.
+    actually matter. Always prints the deduped /run one-liner —
+    no flag needed. The operator pastes it to drive a full campaign.
 
-    --suggest-phases prints a single `/run <h> --phases a,b,c` line
-    that the operator can copy-paste to drive the whole campaign off
-    the fingerprint. Phases from all triggered suggestions are
-    deduped while preserving order.
+    Tech → campaign routing lives in argus/fingerprint.py; new tech
+    classes are one dict row.
     """
     import shlex
     from argus import fingerprint as fp_mod
@@ -3320,11 +3386,12 @@ def _handle_fingerprint(arg: str, console: Console) -> None:
         console.print(f"  [err]Bad args: {e}[/]")
         return
     if not tokens:
-        console.print("  [err]Usage: /fingerprint <handle> "
-                       "[--suggest-phases][/]")
+        console.print("  [err]Usage: /fingerprint <handle>[/]")
         return
     handle = tokens[0].strip().lower()
-    suggest = "--suggest-phases" in tokens[1:]
+    # Backwards-compat: --suggest-phases is now the default, flag
+    # becomes a no-op. Rejecting it would break old pastes.
+    suggest = True
 
     r = fp_mod.fingerprint(handle)
     sources_line = " · ".join(
@@ -3394,49 +3461,186 @@ def _handle_fingerprint(arg: str, console: Console) -> None:
 
 
 def _handle_oneliners(arg: str, console: Console) -> None:
-    """/oneliners [phase|query]
+    """/oneliners [phase|query]              — list, grouped by phase
+    /oneliners run <id> <handle> [--exec]    — render + print or execute
+    /oneliners show <id> [<handle>]          — render one (no exec)
 
-    Curated bb one-liners grouped by phase, for manual probing when
-    /run's automated chain is done. Not what sift dispatches —
-    these are copy-paste recipes.
+    `<id>` is a stable phase/index combo like "xss/2" (the number
+    shown in the listing). `<handle>` lets the renderer substitute
+    <TARGET> and <APEX> from scope.json, and <FILE>-style paths
+    from targets/<h>/recon/. Without a handle, placeholders stay
+    verbatim so you can paste into a different context.
 
-    With no arg: lists every phase's entries.
-    With a phase name: only that phase's entries.
-    With a free-text query: substring match over phase/purpose/cmd.
+    --exec actually runs the rendered command in a shell. Without
+    it, we print the resolved line only — safer default, since a
+    one-liner can pipe to curl / build URLs etc.
     """
+    import shlex
+    import subprocess
     from argus import oneliners as ol_mod
+    from argus import fingerprint as fp_mod
+    from argus import targets as targets_mod
 
+    tokens = arg.split() if arg else []
+
+    # Subcommand dispatch
+    if tokens and tokens[0] in ("run", "show"):
+        sub = tokens[0]
+        rest = tokens[1:]
+        if not rest:
+            console.print(f"  [err]Usage: /oneliners {sub} "
+                           "<phase>/<index> [<handle>] "
+                           + ("[--exec]" if sub == "run" else "")
+                           + "[/]")
+            return
+        oid = rest[0]
+        exec_flag = "--exec" in rest[1:]
+        handle = next((t for t in rest[1:] if not t.startswith("--")),
+                        None)
+        _oneliners_render(oid, handle, run_exec=exec_flag and sub == "run",
+                           console=console)
+        return
+
+    # List mode — the original behavior, now with stable IDs.
     q = arg.strip()
+    hits_by_phase: dict[str, list] = {}
     if q:
         hits = ol_mod.search(q)
         if not hits:
-            console.print(f"  [muted]No oneliners matched "
-                           f"{q!r}[/]")
+            console.print(f"  [muted]No oneliners matched {q!r}[/]")
             return
-        grouped: dict[str, list] = {}
         for e in hits:
-            grouped.setdefault(e.phase, []).append(e)
+            hits_by_phase.setdefault(e.phase, []).append(e)
     else:
-        grouped = ol_mod.by_phase()
+        hits_by_phase = ol_mod.by_phase()
 
-    total = sum(len(v) for v in grouped.values())
+    total = sum(len(v) for v in hits_by_phase.values())
     console.print(Padding(Panel(
         f"[accent]oneliners[/] · [muted]{total} recipe(s) across "
-        f"{len(grouped)} phase(s)[/]"
+        f"{len(hits_by_phase)} phase(s)[/]"
         + (f" · [muted]query: {q!r}[/]" if q else ""),
         border_style="muted", padding=(0, 1), expand=False,
     ), (0, 0, 0, 2)))
 
-    for phase in sorted(grouped):
+    for phase in sorted(hits_by_phase):
         console.print(Padding(Rule(f"[accent]{phase}[/]",
                                       style="muted", align="left"),
                                  (0, 0, 0, 2)))
-        for e in grouped[phase]:
-            console.print(f"    [ok]•[/] [muted]{e.purpose}[/]")
-            console.print(f"      [accent]{e.command}[/]")
-    console.print(f"\n  [muted]Filter: /oneliners <phase>  ·  "
-                   "/oneliners <query>  ·  placeholders: <TARGET>, "
-                   "<APEX>, <FILE>[/]")
+        for idx, e in enumerate(hits_by_phase[phase], start=1):
+            oid = f"{phase}/{idx}"
+            console.print(f"    [muted]{oid:14s}[/] "
+                           f"[ok]•[/] [muted]{e.purpose}[/]")
+            console.print(f"    {'':14s}   [accent]{e.command}[/]")
+    console.print(f"\n  [muted]Render one: [accent]/oneliners show "
+                   "<id> [<handle>][/]  [muted]· Run: "
+                   "[accent]/oneliners run <id> <handle> --exec[/]")
+
+
+def _oneliners_render(
+    oid: str, handle: str | None, run_exec: bool, console: Console,
+) -> None:
+    """Resolve a one-liner by id, substitute placeholders from the
+    handle's scope + recon files, print it, optionally exec."""
+    import re
+    import shlex
+    import subprocess
+    import json as _json
+    from argus import oneliners as ol_mod
+    from argus import targets as targets_mod
+
+    # Resolve the id → entry.
+    try:
+        phase, idx_str = oid.split("/", 1)
+        idx = int(idx_str)
+    except (ValueError, AttributeError):
+        console.print(f"  [err]Bad id: {oid!r} "
+                       "(use `<phase>/<index>`, e.g. xss/2)[/]")
+        return
+    grouped = ol_mod.by_phase()
+    entries = grouped.get(phase, [])
+    if idx < 1 or idx > len(entries):
+        console.print(f"  [err]No entry {idx} in phase "
+                       f"{phase!r} (have {len(entries)})[/]")
+        return
+    entry = entries[idx - 1]
+
+    # Build substitution map.
+    subs: dict[str, str] = {}
+    if handle:
+        tdir = targets_mod.TARGETS_ROOT / handle
+        subs["<TARGET>"] = handle  # a URL-ish fallback is picked below
+        # Pull apex from scope.json
+        scope_json = tdir / "scope" / "scope.json"
+        apex = ""
+        first_host = ""
+        if scope_json.is_file():
+            try:
+                data = _json.loads(scope_json.read_text())
+                for row in data.get("in_scope", []):
+                    ident = (row.get("identifier") or "").strip()
+                    if not ident:
+                        continue
+                    host = re.sub(r"^https?://", "", ident)\
+                             .split("/", 1)[0]\
+                             .removeprefix("*.").lower()
+                    if "." not in host:
+                        continue
+                    if not first_host:
+                        first_host = host
+                    parts = host.split(".")
+                    apex = ".".join(parts[-2:])
+                    break
+            except (OSError, _json.JSONDecodeError):
+                pass
+        if apex:
+            subs["<APEX>"] = apex
+        if first_host:
+            subs["<TARGET>"] = f"https://{first_host}"
+        # Replace recon file names with their real absolute path.
+        recon = tdir / "recon"
+        if recon.is_dir():
+            for name in ("live-hosts.txt", "urls.txt",
+                           "urls-params.txt", "subdomains.txt",
+                           "js-files.txt", "endpoints.txt"):
+                real = recon / name
+                if real.is_file():
+                    subs[name] = str(real)
+
+    rendered = entry.command
+    for k, v in subs.items():
+        rendered = rendered.replace(k, v)
+    unresolved = re.findall(r"<[A-Z_]+>", rendered)
+
+    console.print(Padding(Panel(
+        f"[accent]{phase}/{idx}[/] · [muted]{entry.purpose}[/]"
+        + (f" · [muted]handle={handle}[/]" if handle else ""),
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+    console.print(f"    [muted]$[/] [accent]{rendered}[/]")
+    if unresolved:
+        console.print(f"    [err]Unresolved placeholders:[/] "
+                       f"[muted]{', '.join(sorted(set(unresolved)))}[/] "
+                       "[muted](pass a handle, or substitute by hand)[/]")
+
+    if not run_exec:
+        console.print(f"\n  [muted]Render only. To execute: "
+                       f"[accent]/oneliners run {phase}/{idx} "
+                       f"{handle or '<handle>'} --exec[/]")
+        return
+
+    if unresolved:
+        console.print(f"  [err]Refusing to exec with unresolved "
+                       "placeholders.[/]")
+        return
+
+    console.print(f"  [muted]Executing in shell…[/]")
+    try:
+        rc = subprocess.run(rendered, shell=True, check=False).returncode
+    except KeyboardInterrupt:
+        console.print(f"  [muted]cancelled[/]")
+        return
+    status = "[ok]ok[/]" if rc == 0 else f"[err]rc={rc}[/]"
+    console.print(f"  {status}")
 
 
 def _handle_multi(arg: str, console: Console) -> None:
@@ -3478,6 +3682,7 @@ def _handle_multi(arg: str, console: Console) -> None:
     mode = "cli"
     dry = False
     auto = False
+    explicit_no_auto = False
     i = 0
     while i < len(tokens):
         t = tokens[i]
@@ -3493,6 +3698,9 @@ def _handle_multi(arg: str, console: Console) -> None:
         elif t == "--auto":
             auto = True
             i += 1
+        elif t == "--no-auto":
+            explicit_no_auto = True
+            i += 1
         elif t.startswith("--"):
             console.print(f"  [err]Unknown flag: {t}[/]")
             return
@@ -3503,6 +3711,17 @@ def _handle_multi(arg: str, console: Console) -> None:
     if not handles:
         console.print("  [err]At least one handle required[/]")
         return
+
+    # Smart default: --auto is implicit when neither --phases nor
+    # --no-auto was given. The operator rarely wants a single phase
+    # list applied verbatim across heterogeneous targets — each
+    # handle's own fingerprint picks better.
+    if not phases_csv and not auto and not explicit_no_auto:
+        auto = True
+        console.print("  [muted]no --phases given — defaulting to "
+                       "--auto (per-handle fingerprint). Use "
+                       "[accent]--no-auto[/] [muted]to run the base "
+                       "pipeline only.[/]")
 
     # If --auto, fingerprint each handle and pick phases. The CSV
     # argument is ignored in auto mode (but we warn).

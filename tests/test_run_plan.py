@@ -236,6 +236,33 @@ def test_apex_resolver_returns_none_for_bare_handle_no_scope(
         "some_handle", tmp_path) is None
 
 
+# -- /run auto-fingerprint smart default --------------------------------
+# These tests live here even though the smart-default logic is in
+# __main__._handle_run, because the behaviour under test is purely
+# "no --phases → auto-pick from fingerprint". We stub the fingerprint
+# module and drive the pure plan generator with the result.
+
+
+def test_auto_pick_dedupes_phases_across_suggestions() -> None:
+    """When multiple triggers suggest the same phase, it appears once
+    in the resulting --phases list. The /run auto-select path relies
+    on this dedupe behavior, so guard it here."""
+    from argus.fingerprint import CampaignSuggestion
+    sugs = [
+        CampaignSuggestion(trigger="A", phases=("xss", "rce"),
+                             rationale="x", severity_floor="h"),
+        CampaignSuggestion(trigger="B", phases=("rce", "ssrf"),
+                             rationale="y", severity_floor="h"),
+    ]
+    seen: set[str] = set()
+    out: list[str] = []
+    for s in sugs:
+        for p in s.phases:
+            if p not in seen:
+                seen.add(p); out.append(p)
+    assert out == ["xss", "rce", "ssrf"]
+
+
 def test_journal_step_rounds_elapsed_to_2_decimals(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

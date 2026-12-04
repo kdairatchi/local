@@ -259,9 +259,10 @@ def pivot(summary: ReconSummary) -> list[PivotCandidate]:
             continue
         if vc in reported_classes:
             continue
+        plural = "hit" if f.lines == 1 else "hits"
         out.append(PivotCandidate(
             vuln_class=vc, source_file=fname, hits_in_file=f.lines,
-            reason=f"classifier with {f.lines} live hits · no prior report",
+            reason=f"classifier with {f.lines} live {plural} · no prior report",
         ))
 
     # Specific signals (sap_commerce, cdc-hits, reflections, nuclei) —

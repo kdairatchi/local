@@ -33,8 +33,26 @@ def test_detect_handle_variants(tmp_path: Path) -> None:
     # Bugcrowd-ish and generic patterns both resolve.
     assert csv_import.detect_handle(tmp_path / "mapbox-scope.csv") == "mapbox"
     assert csv_import.detect_handle(tmp_path / "patchstack_targets.csv") == "patchstack"
-    # Garbage names return None.
+    # Garbage names at a path with no `targets/<h>/` return None.
     assert csv_import.detect_handle(tmp_path / "randomfile.csv") is None
+
+
+def test_detect_handle_from_parent_dir(tmp_path: Path) -> None:
+    """A generic filename under targets/<handle>/ infers from the dir."""
+    tdir = tmp_path / "claude-bug-bounty" / "targets" / "essity"
+    tdir.mkdir(parents=True)
+    scope = tdir / "scope.csv"
+    scope.write_text("identifier\nhttps://essity.com\n")
+    assert csv_import.detect_handle(scope) == "essity"
+
+
+def test_detect_handle_parent_dir_rejects_invalid(tmp_path: Path) -> None:
+    """Parent dir fallback should not accept a clearly garbage dir name."""
+    tdir = tmp_path / "targets" / "has spaces and bad chars!"
+    tdir.mkdir(parents=True)
+    f = tdir / "scope.csv"
+    f.write_text("identifier\n")
+    assert csv_import.detect_handle(f) is None
 
 
 def test_parse_classifies_h1_export(h1_export: Path) -> None:

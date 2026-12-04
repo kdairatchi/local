@@ -1723,6 +1723,10 @@ def _handle_phases(arg: str, console: Console) -> None:
         if p.related_commands:
             console.print(f"  [muted]related:[/] "
                            f"[accent]{', '.join(p.related_commands)}[/]")
+        # Concrete bbcli invocation so the operator can copy-paste.
+        console.print(f"  [muted]bbcli:[/] "
+                       f"[accent]bbcli brain hunt <handle> --phase "
+                       f"{p.name}[/]")
         return
 
     # List by category.

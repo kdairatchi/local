@@ -101,12 +101,19 @@ def _is_falsy(v: str) -> bool:
 
 
 def detect_handle(path: Path) -> str | None:
-    """Pull the handle out of an export filename.
+    """Pull the handle out of an export filename, with a parent-dir fallback.
 
-    Known patterns:
+    Filename patterns (checked first):
       scopes_for_<handle>_at_<ts>.csv       (HackerOne)
       <handle>-scope.csv                     (Bugcrowd variant)
       <handle>_targets.csv                   (generic)
+
+    Parent-dir fallback (when filename is generic like `scope.csv`):
+      .../claude-bug-bounty/targets/<handle>/scope.csv  → <handle>
+      .../targets/<handle>/anything.csv                 → <handle>
+
+    Returns None if neither path tells us the handle; the caller should
+    then require --handle explicitly.
     """
     stem = path.stem
     m = re.match(r"scopes?_for_([a-z0-9][a-z0-9._-]{0,63})_at_", stem, re.I)
@@ -115,6 +122,16 @@ def detect_handle(path: Path) -> str | None:
     m = re.match(r"([a-z0-9][a-z0-9._-]{0,63})[-_](scope|targets?)", stem, re.I)
     if m:
         return m.group(1).lower()
+    # Parent-dir fallback — infer from .../targets/<handle>/… layout.
+    try:
+        parts = path.resolve().parts
+    except OSError:
+        return None
+    for i, part in enumerate(parts[:-1]):
+        if part == "targets" and i + 1 < len(parts) - 1:
+            candidate = parts[i + 1].lower()
+            if re.match(r"^[a-z0-9][a-z0-9._-]{0,63}$", candidate):
+                return candidate
     return None
 
 

@@ -240,6 +240,22 @@ def test_pivot_does_not_double_emit_same_class(
     assert len(classes) == len(set(classes))
 
 
+def test_pivot_reason_uses_singular_hit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Grammar polish: '1 live hit', 'N live hits'."""
+    monkeypatch.setattr(recon_summary, "TARGETS_ROOT", tmp_path / "targets")
+    recon = tmp_path / "targets" / "foo" / "recon"
+    recon.mkdir(parents=True)
+    (recon / "gf-rce.txt").write_text("x\n")      # 1 hit
+    (recon / "gf-xss.txt").write_text("a\nb\n")   # 2 hits
+    _stub_reports(monkeypatch, [])
+    s = recon_summary.summarize("foo")
+    reasons = {c.vuln_class: c.reason for c in recon_summary.pivot(s)}
+    assert "1 live hit · no prior report" in reasons["rce"]
+    assert "2 live hits · no prior report" in reasons["xss"]
+
+
 def test_pivot_skips_empty_signal_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

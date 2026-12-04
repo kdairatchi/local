@@ -2947,8 +2947,9 @@ def _handle_run(arg: str, console: Console) -> None:
     import shlex
     import shutil
     import subprocess
-    from argus import phases as phases_mod, scope_gate
-    from argus import recon_summary, targets as targets_mod
+    from argus import phases as phases_mod
+    from argus import targets as targets_mod
+    from argus import run_plan as run_plan_mod
 
     try:
         tokens = shlex.split(arg) if arg else []
@@ -3004,72 +3005,13 @@ def _handle_run(arg: str, console: Console) -> None:
         return
 
     bbcli_bin = shutil.which("bbcli")
-    bb_root = Path.home() / "claude-bug-bounty"
-
-    # Resolve per-phase CLI runners. Map a phase → shell runner under
-    # ~/claude-bug-bounty/tools/. When no runner exists for a phase,
-    # cli mode falls back to bbcli brain hunt with a warning in the
-    # plan so the operator sees what's happening.
-    cli_phase_runners: dict[str, Path] = {
-        "recon":          bb_root / "tools" / "recon_chain.sh",
-        "subdomain-enum": bb_root / "tools" / "recon_chain.sh",
-        "js-mining":      bb_root / "tools" / "recon_chain.sh",
-    }
-    # jsattack handles its own pipeline for js-attack + mobile-app;
-    # it takes a hosts file from recon_chain.sh's output.
-    jsattack_bin = shutil.which("jsattack") \
-                    or str(Path.home() / ".local" / "bin" / "jsattack")
-    live_hosts = tdir / "recon" / "live-hosts.txt"
-
-    def _recon_argv() -> list[str]:
-        if mode == "cli":
-            chain = bb_root / "tools" / "recon_chain.sh"
-            return ["recon_chain.sh", str(chain), handle] if chain.is_file() \
-                    else ["bbcli", "brain", "hunt", "--phase", "recon", handle]
-        return ["bbcli", "brain", "hunt", "--phase", "recon", handle]
-
-    def _phase_argv(ph: str) -> list[str]:
-        if mode == "cli":
-            runner = cli_phase_runners.get(ph)
-            if runner and runner.is_file():
-                return [runner.name, str(runner), handle]
-            # js-attack phase → jsattack CLI against the live-hosts
-            # file that recon_chain.sh produced. Requires recon step
-            # to have run first (which /run ensures).
-            if ph == "js-attack" and Path(jsattack_bin).is_file():
-                return ["jsattack", jsattack_bin, "recon",
-                        "-f", str(live_hosts), "--silent"]
-            if ph == "mobile-app" and Path(jsattack_bin).is_file():
-                apks = tdir / "apks.txt"
-                if apks.is_file():
-                    return ["jsattack", jsattack_bin, "mobile",
-                            "-f", str(apks)]
-            # No dedicated CLI runner — fallback annotation shows
-            # this in the dry-run output.
-            return ["bbcli", "brain", "hunt", "--phase", ph, handle]
-        return ["bbcli", "brain", "hunt", "--phase", ph, handle]
-
-    plan: list[tuple[str, list[str]]] = []
-    plan.append(("lock scope",
-                 ["/target", "lock", handle]))
-    plan.append((f"run recon ({mode})",
-                 _recon_argv()))
-    plan.append(("triage recon",
-                 ["/recon", handle, "--dupcheck"]))
-    plan.append(("classify rce candidates",
-                 ["/rce", "classify", handle]))
-    for ph in phases_arg:
-        step_argv = _phase_argv(ph)
-        # In cli mode, surface when there's no dedicated CLI runner
-        # for a phase — those still route through bbcli brain hunt
-        # (which uses an LLM). This keeps "mode=cli" honest instead
-        # of silently falling back.
-        suffix = f"({mode})"
-        if mode == "cli" and step_argv[0] == "bbcli":
-            suffix = "(cli→ai fallback)"
-        plan.append((f"phase {ph} {suffix}", step_argv))
-    plan.append(("overview",
-                 ["/target", "dashboard", handle]))
+    plan_obj = run_plan_mod.build_plan(handle, mode, phases_arg)
+    # Legacy-shape list for the rest of this handler (which was
+    # already written against (label, argv) tuples). The plan
+    # module is the source of truth; this is just unpacking.
+    plan: list[tuple[str, list[str]]] = [
+        (s.label, list(s.argv)) for s in plan_obj.steps
+    ]
 
     # Sentinel prefixes: argv[0] is a display label, argv[1] is the
     # real binary path, argv[2:] are the actual args. Used for shell
@@ -3192,6 +3134,21 @@ def _handle_run(arg: str, console: Console) -> None:
                        + (f" · rc={rc}" if rc not in (0, None) else "")
                        + "[/]")
         outcomes.append((i, label, status, elapsed, rc))
+        # Journal row per step — closes the "run doesn't journal
+        # per-step evidence" gap so payout-analyst and /journal-tail
+        # see /run activity.
+        try:
+            run_plan_mod.journal_step(
+                handle=handle,
+                step=plan_obj.steps[i - 1],
+                index=i,
+                total=len(plan),
+                status=status,
+                rc=rc,
+                elapsed=elapsed,
+            )
+        except Exception:
+            pass
         console.print()
 
     # Visual summary — mirrors /doctor's style so the shape is familiar.

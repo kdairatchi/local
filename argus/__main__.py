@@ -63,6 +63,7 @@ COMMANDS = {
     "multi": "multi-target /run — SMART defaults: /multi <h1> <h2> ...  (auto-picks phases per handle via /fingerprint). Override with --phases or --no-auto. Flags: --mode cli|ai, --dry-run.",
     "history": "recent /run activity from hunt_journal: /history · /history <handle> · /history --limit N. Groups contiguous steps per target into runs, shows target · steps · status mix · elapsed · phases.",
     "next": "what to hunt next, ranked: /next [--limit N]. Reads targets/ + journal + /fingerprint per handle, scores by locked/fresh/campaigns/fail-signal/stale, prints the single-line next command for the top pick.",
+    "replay": "rerun the last /run for a target with the same phases: /replay <handle> [--mode cli|ai] [--dry-run]. Reads hunt_journal, pulls the phase list from the latest cluster of run-step rows, hands off to /run. Expands batched 'nuclei:a+b+c' back into separate phases.",
     "arsenal": "arsenal: /arsenal  (launch Go TUI, 200+ cheats, auto-paste selected)  ·  /arsenal html  (open local 310KB field manual in browser)  ·  /arsenal --search <q>  ·  /arsenal --category <c>  ·  /arsenal --where",
     "csv": "import a scope CSV (H1/Bugcrowd/Intigriti): /csv <path> [--handle <h>] [--dry-run]  — writes SCOPE.md + scope/scope.json for the detected handle",
     "recon": "summarize recon/: /recon <handle> [--dupcheck]  ·  /recon snapshot <handle>  ·  /recon diff <handle>  ·  /recon pivot <handle>  — classifier hits sort to top; --dupcheck flags closed classes; snapshot/diff surfaces delta; pivot ranks classes with signal AND no prior report",
@@ -136,7 +137,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["intel", "scope", "csv", "recon", "dedup", "chain", "replay", "retest", "cvss",
       "capture", "import", "search", "smart", "phases", "oob", "rce", "tools",
       "arsenal", "jsattack", "run", "gaps", "fingerprint", "oneliners",
-      "multi", "history", "next"],
+      "multi", "history", "next", "replay"],
      "Pre-hunt intel, scope ops, dedup/chain/replay/retest, CVSS Base, "
      "one-shot capture + HAR import, SearXNG wrapper, smart engine router."),
     ("Both modes · targets + dashboard",
@@ -3349,11 +3350,6 @@ def _handle_gaps(arg: str, console: Console) -> None:
          "have populated that file first. /run chains them so this "
          "works end-to-end, but /run <h> --phases sqli alone on a "
          "bare target will scan nothing and exit clean."),
-        ("moderate", "ffuf http-fuzz runner still templated",
-         "ffuf needs a URL target. The cli runner outputs "
-         "`-u FUZZ://REPLACE-WITH-HOST/FUZZ` as a placeholder; exec "
-         "won't resolve that to something useful. Needs a live-hosts "
-         "loop, or should be marked as advisory-only in cli mode."),
         ("moderate", "`/health` in /doctor footer isn't a command",
          "Several /doctor rows reference `/health` as a next step but "
          "no handler exists. Either wire it (shortcut for /doctor + "
@@ -3365,11 +3361,6 @@ def _handle_gaps(arg: str, console: Console) -> None:
          "regex-matches 'recon' or 'research' anywhere in the user "
          "prompt, including this conversation's casual mentions. "
          "One-line regex fix in that repo — not sift-side."),
-        ("nit", "ffuf http-fuzz runner still templated",
-         "ffuf needs a real URL target. The cli runner outputs "
-         "`-u FUZZ://REPLACE-WITH-HOST/FUZZ` as a placeholder; exec "
-         "won't resolve that to something useful. Needs a live-hosts "
-         "loop, or should be marked advisory-only in cli mode."),
     ]
 
     # Filter by severity if arg given.
@@ -3689,6 +3680,123 @@ def _oneliners_render(
         return
     status = "[ok]ok[/]" if rc == 0 else f"[err]rc={rc}[/]"
     console.print(f"  {status}")
+
+
+def _handle_replay(arg: str, console: Console) -> None:
+    """/replay <handle> [--mode cli|ai] [--dry-run]
+
+    Rerun the most recent /run for `handle`. Extracts the phase list
+    from the journal's step_label fields (phase <name> (cli)), drops
+    the base-pipeline labels (lock scope, triage, classify, overview),
+    and hands the result straight to /run.
+
+    The point: "/run the same thing I ran on this target last time"
+    is the single most common follow-up action, and it currently
+    takes copying the phase list from /history by hand.
+    """
+    import json as _json
+    import shlex
+    from argus.run_plan import HUNT_JOURNAL
+
+    try:
+        tokens = shlex.split(arg) if arg else []
+    except ValueError as e:
+        console.print(f"  [err]Bad args: {e}[/]")
+        return
+    if not tokens:
+        console.print("  [err]Usage: /replay <handle> "
+                       "[--mode cli|ai] [--dry-run][/]")
+        return
+
+    handle = tokens[0].strip().lower()
+    passthrough: list[str] = tokens[1:]
+
+    if not HUNT_JOURNAL.exists():
+        console.print(f"  [muted]No journal at {HUNT_JOURNAL}. "
+                       f"Run [accent]/run {handle}[/] [muted]first.[/]")
+        return
+
+    # Read every run-step row for this handle, pick the most recent
+    # contiguous cluster (within a 10min window of the latest ts),
+    # extract phase names from "phase <name> (...)" step labels.
+    rows: list[dict] = []
+    try:
+        with HUNT_JOURNAL.open() as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    row = _json.loads(line)
+                except _json.JSONDecodeError:
+                    continue
+                if row.get("kind") != "run-step":
+                    continue
+                if row.get("target", "").lower() != handle:
+                    continue
+                rows.append(row)
+    except OSError as e:
+        console.print(f"  [err]Journal read failed: {e}[/]")
+        return
+
+    if not rows:
+        console.print(f"  [muted]No prior /run for {handle} "
+                       "in journal. Try [accent]/run "
+                       f"{handle}[/][muted].[/]")
+        return
+
+    def _parse_ts(s: str) -> float:
+        try:
+            return time.mktime(time.strptime(s, "%Y-%m-%dT%H:%M:%SZ"))
+        except (ValueError, TypeError):
+            return 0.0
+
+    rows.sort(key=lambda r: _parse_ts(r.get("ts", "")), reverse=True)
+    latest_ts = _parse_ts(rows[0].get("ts", ""))
+    # Keep only rows within 10 minutes of the latest — that's
+    # one run.
+    cluster = [r for r in rows
+                 if abs(_parse_ts(r.get("ts", "")) - latest_ts) <= 600]
+    cluster.sort(key=lambda r: r.get("step_index", 0))
+
+    phases: list[str] = []
+    for r in cluster:
+        lbl = r.get("step_label", "")
+        if lbl.startswith("phase "):
+            name = lbl[len("phase "):].split(" (")[0]
+            # If a batched nuclei phase shows up, expand it back
+            # into its constituent phases so replay doesn't skip
+            # the batching logic.
+            if name.startswith("nuclei:"):
+                for p in name.split(":", 1)[1].split("+"):
+                    if p and p not in phases:
+                        phases.append(p)
+            elif name not in phases:
+                phases.append(name)
+
+    if not phases:
+        console.print(f"  [muted]Found {len(cluster)} step(s) for "
+                       f"{handle} but no phase labels — the last run "
+                       "was the base pipeline. Re-running that:[/]")
+
+    # Hand off to /run with the reconstructed phases and any extra
+    # flags the operator passed (--mode, --dry-run).
+    inner = handle
+    if phases:
+        inner += f" --phases {','.join(phases)}"
+    if passthrough:
+        inner += " " + " ".join(shlex.quote(a) for a in passthrough)
+
+    console.print(Padding(Panel(
+        f"[accent]/replay {handle}[/] · [muted]{len(phases)} "
+        f"phase(s) from journal · last run "
+        f"{rows[0].get('ts', '?')}[/]",
+        border_style="muted", padding=(0, 1), expand=False,
+    ), (0, 0, 0, 2)))
+    if phases:
+        console.print(f"  [muted]Phases:[/] "
+                       f"[accent]{','.join(phases)}[/]")
+    _run_internal("run", inner, console)
 
 
 def _handle_next(arg: str, console: Console) -> None:
@@ -6151,6 +6259,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_history(arg, console)
     elif cmd == "next":
         _handle_next(arg, console)
+    elif cmd == "replay":
+        _handle_replay(arg, console)
     elif cmd == "intel":
         _handle_intel(arg, console)
     elif cmd == "chain" and arg.strip().startswith("plan"):

@@ -286,25 +286,11 @@ def _resolve_cli_runner(phase: str, handle: str) -> list[str] | None:
         if s3.is_file():
             return ["s3_takeover_scan.sh", str(s3), handle]
 
-    # -- http-fuzz: ffuf against the live-hosts (basic dirfuzz) ------
+    # -- http-fuzz: ffuf_chain.sh loops live-hosts under ffuf -------
     if phase == "http-fuzz":
-        ffuf = _bin("ffuf", go_bin / "ffuf")
-        if ffuf:
-            # Common wordlist location — if missing, fall through.
-            wl = Path.home() / "tools" / "SecLists" / "Discovery" \
-                   / "Web-Content" / "common.txt"
-            if wl.is_file() and live_hosts.is_file():
-                # First live host only — ffuf is per-URL; operator
-                # loops for the rest, or edits the plan.
-                # Use shell-friendly placeholder so dry-run is clear.
-                out = findings / "ffuf.json"
-                # ffuf takes the URL via -u with FUZZ; we leave it
-                # templated so the operator sees the pattern.
-                return ["ffuf", ffuf,
-                         "-w", str(wl),
-                         "-u", "FUZZ://REPLACE-WITH-HOST/FUZZ",
-                         "-o", str(out), "-of", "json",
-                         "-s", "-mc", "200,301,302,401,403"]
+        chain_ffuf = bb / "ffuf_chain.sh"
+        if chain_ffuf.is_file():
+            return ["ffuf_chain.sh", str(chain_ffuf), handle]
 
     # -- code-audit: semgrep against local source (if cloned) --------
     if phase == "code-audit":

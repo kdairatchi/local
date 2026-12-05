@@ -5857,75 +5857,81 @@ def _health_check(agent: Agent, console: Console) -> None:
     console.print(Padding(t, (0, 0, 0, 2)))
 
 
-def _handle_backend(agent: Agent, arg: str, console: Console) -> None:
-    """/backend                       — show the active backend
-    /backend llama|lmstudio       — hot-swap to the other backend
+def _swap_backend(agent: Agent, want: str, console: Console,
+                    quiet: bool = False) -> bool:
+    """Swap agent.client to `want` ("llama"|"lmstudio"), probing first.
 
-    Rebuilds agent.client in place. If the target is unreachable,
-    keeps the current client and reports the probe error — never
-    leaves the session with a dead client.
-
-    Session continuity: swapping backend does NOT reset conversation
-    history, skills, or profile. It only changes which server
-    actually generates the next turn. Model-specific capabilities
-    (ctx size, tool-use fidelity) will differ — use /doctor to see.
+    Returns True on successful swap, False if unreachable / invalid /
+    already active. Shared by /backend and /profile (when a profile
+    declares a preferred backend). Never leaves the session with a
+    broken client — refusal preserves the current state.
     """
+    import os
     from argus.client import LlamaClient, LMStudioClient
     from argus.config import BACKENDS, DEFAULT_URLS
 
-    arg = arg.strip()
+    if want not in BACKENDS:
+        if not quiet:
+            console.print(f"  [err]unknown backend: {want!r}[/] "
+                           f"[muted](known: {', '.join(BACKENDS)})[/]")
+        return False
+
+    current = agent.cfg.backend
+    if want == current:
+        if not quiet:
+            console.print(f"  [muted]already on[/] [accent]{current}[/]")
+        return False
+
+    url = DEFAULT_URLS[want]
+    api_key = os.environ.get("ARGUS_API_KEY") or agent.cfg.api_key
+
+    new_client = (LlamaClient(url) if want == "llama"
+                    else LMStudioClient(url, api_key=api_key))
+    if not new_client.health():
+        if not quiet:
+            console.print(f"  [err]{want} not reachable at {url}[/]")
+            if want == "llama":
+                console.print("  [muted]Start it with [accent]sift-llama up[/]"
+                               "[muted] (or launch llama-server.exe on Windows).[/]")
+            else:
+                console.print("  [muted]Open LM Studio and load a model.[/]")
+            console.print(f"  [muted]Staying on [accent]{current}[/] "
+                           f"[muted]at [accent]{agent.cfg.server_url}[/][/]")
+        return False
+
+    agent.client = new_client
+    agent.cfg.backend = want
+    agent.cfg.server_url = url
+    if not quiet:
+        console.print(f"  [ok]switched to[/] [accent]{want}[/] "
+                       f"[muted]· {url}[/]")
+    return True
+
+
+def _handle_backend(agent: Agent, arg: str, console: Console) -> None:
+    """/backend                       — show the active backend
+    /backend llama|lmstudio       — hot-swap to the other backend"""
+    from argus.config import BACKENDS
+
+    arg = arg.strip().lower()
     current = agent.cfg.backend
     if not arg:
         other = "lmstudio" if current == "llama" else "llama"
         console.print(f"  [ok]active[/]   [accent]{current}[/] "
                        f"[muted]· {agent.cfg.server_url}[/]")
+        # Show which profile prefers which backend so the operator
+        # knows what /profile will auto-swap to.
+        prefs = [f"{n}→{p.backend}" for n, p in PROFILES.items()
+                  if p.backend]
+        if prefs:
+            console.print(f"  [muted]profile prefs: {' · '.join(prefs)}[/]")
         console.print(f"  [muted]switch:  [accent]/backend {other}[/]")
         return
 
-    want = arg.lower()
-    if want not in BACKENDS:
-        console.print(f"  [err]unknown backend: {arg!r}[/] "
-                       f"[muted](known: {', '.join(BACKENDS)})[/]")
-        return
-    if want == current:
-        console.print(f"  [muted]already on[/] [accent]{current}[/]")
-        return
-
-    # Build the candidate client with the same credentials pattern
-    # argus' main() uses: default URL for the target backend, same
-    # api key from env/cfg.
-    import os
-    url = os.environ.get("ARGUS_URL") if want == current else DEFAULT_URLS[want]
-    if not url:
-        url = DEFAULT_URLS[want]
-    api_key = os.environ.get("ARGUS_API_KEY") or agent.cfg.api_key
-
-    if want == "llama":
-        new_client = LlamaClient(url)
-    else:
-        new_client = LMStudioClient(url, api_key=api_key)
-
-    # Probe before committing.
-    if not new_client.health():
-        console.print(f"  [err]{want} not reachable at {url}[/]")
-        if want == "llama":
-            console.print(f"  [muted]Start it with [accent]sift-llama up[/]"
-                           "[muted] (or launch llama-server.exe on Windows).[/]")
-        else:
-            console.print("  [muted]Open LM Studio and load a model.[/]")
-        console.print(f"  [muted]Staying on [accent]{current}[/] "
-                       f"[muted]at [accent]{agent.cfg.server_url}[/][/]")
-        return
-
-    # Swap.
-    agent.client = new_client
-    agent.cfg.backend = want
-    agent.cfg.server_url = url
-    console.print(f"  [ok]switched to[/] [accent]{want}[/] "
-                   f"[muted]· {url}[/]")
-    console.print(f"  [muted]Session history preserved. "
-                   "Env var [accent]ARGUS_BACKEND[/] [muted]in "
-                   "~/.zshrc still pins the DEFAULT at startup.[/]")
+    if _swap_backend(agent, arg, console):
+        console.print(f"  [muted]Session history preserved. "
+                       "Env var [accent]ARGUS_BACKEND[/] [muted]in "
+                       "~/.zshrc still pins the DEFAULT at startup.[/]")
 
 
 def _handle_model(agent: Agent, arg: str, console: Console) -> None:
@@ -6668,14 +6674,18 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
                 "audit":    "static source/binary review — sinks on sources, "
                             "no network traffic",
             }
-            console.print(f"  Current profile: [accent]{agent.profile.name}[/]")
+            console.print(f"  Current profile: [accent]{agent.profile.name}[/] "
+                           f"[muted](backend [accent]{agent.cfg.backend}[/][muted])[/]")
             for name in PROFILES:
                 hint = _PROFILE_HINTS.get(name, "")
                 marker = "[ok]●[/]" if name == agent.profile.name else "[muted]·[/]"
+                prof = PROFILES[name]
+                bend = f"[muted]→ {prof.backend}[/]" if prof.backend else ""
                 console.print(f"    {marker} [accent]{name:9s}[/] "
-                               f"[muted]— {hint}[/]")
+                               f"{bend:20s} [muted]— {hint}[/]")
             console.print(f"  [muted]Switch with [accent]/profile <name>[/] "
-                           f"(starts a new session, system prompt is frozen)[/]")
+                           f"(starts a new session; swaps backend if the "
+                           "profile prefers one and it's reachable)[/]")
         elif arg not in PROFILES:
             console.print(f"  [err]Unknown profile. Choose: "
                            f"{', '.join(PROFILES)}[/]")
@@ -6686,6 +6696,22 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
             agent.new_session()  # the system prompt is frozen per session
             console.print(f"  [ok]Switched to[/] [accent]{arg}[/] "
                            f"[muted]profile — new session started.[/]")
+            # Profile-preferred backend swap — only probes + swaps
+            # when the pref is set, differs from active, AND is
+            # reachable. On refusal, print one hint, keep current.
+            pref = agent.profile.backend
+            if pref and pref != agent.cfg.backend:
+                console.print(f"  [muted]Profile prefers backend "
+                               f"[accent]{pref}[/] [muted]— probing...[/]")
+                if _swap_backend(agent, pref, console, quiet=True):
+                    console.print(f"  [ok]Auto-switched backend to "
+                                   f"[accent]{pref}[/] [muted]· "
+                                   f"{agent.cfg.server_url}[/]")
+                else:
+                    console.print(f"  [muted]Backend [accent]{pref}[/] "
+                                   "[muted]unreachable — staying on [/]"
+                                   f"[accent]{agent.cfg.backend}[/][muted]. "
+                                   f"Start it, then /backend {pref}.[/]")
     elif cmd == "context":
         c = agent.conv
         console.print(f"  Context ~{c.tokens:,} tokens · soft limit {agent.cfg.soft_limit:,} · "

@@ -18,6 +18,11 @@ class Profile:
     # Recommended reasoning effort for this profile; None = use the config default.
     # A CLI --effort / explicit setting still overrides it.
     effort: str | None = None
+    # Recommended local backend ("llama" | "lmstudio" | None). When set, the
+    # /profile command auto-swaps to this backend if it's reachable. The
+    # ARGUS_BACKEND env var in ~/.zshrc still wins for the FIRST session
+    # — this only kicks in on an explicit /profile swap.
+    backend: str | None = None
 
 
 CODING = Profile(
@@ -41,6 +46,7 @@ CODING = Profile(
            "    /skills         — load a skill for a known task shape\n"
            "    /tools          — ~/tools inventory by hunt phase\n"
            "    /tools --bbcli  — ~/claude-bug-bounty/tools by function"),
+    backend="lmstudio",   # coding benefits from the larger LM Studio model
 )
 
 # Security testing preset. Argus runs locally and is driven by a professional
@@ -99,6 +105,7 @@ PENTEST = Profile(
            "- Stay within the operator's scope; flag anything that would reach outside it instead of "
            "proceeding silently."),
     effort="medium",
+    backend="llama",   # pentest: fast local turns beat big-model latency
 )
 
 # Recon profile — surface mapping only. No probing, no exploitation,
@@ -139,6 +146,7 @@ RECON = Profile(
            "high-value endpoints, and a short list of hypotheses for the "
            "next (pentest) session to test."),
     effort="low",
+    backend="llama",   # recon is read-only glue work — speed matters most
 )
 
 
@@ -203,6 +211,7 @@ RESEARCH = Profile(
            "- When it turns into something testable live, hand off: "
            "'switch to --profile pentest for the on-target run.'"),
     effort="high",
+    backend="lmstudio",   # research: reasoning depth > speed; use larger model
 )
 
 
@@ -237,6 +246,7 @@ AUDIT = Profile(
            "- Deliverable: a ranked candidate list with CVSS estimate, "
            "repro hypothesis, and the specific patch that would fix it."),
     effort="high",
+    backend="lmstudio",   # audit: careful reading, prefer the bigger model
 )
 
 

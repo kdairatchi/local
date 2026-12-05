@@ -261,6 +261,54 @@ def _parse_hunt_binary_json(path: Path) -> list[FindingRow]:
     return out
 
 
+def _parse_rea_studio_json(path: Path) -> list[FindingRow]:
+    """Parse rea-studio full-audit --output JSON.
+
+    Verified against ~/reaStudio/rea_studio/cli/main.py:589-603.
+    Shape:
+
+        {
+          "binary": "<abs path>",
+          "campaign_id": "...",
+          "artifact_id": "<sha256>",
+          "kind": "pe"|"elf"|"macho"|"apk"|...,
+          "arch": "x86_64"|"arm64"|...,
+          "risk_grade": "A"|"B"|...,
+          "risk_score": 0-100,
+          "summary": {"finding_total": N,
+                      "severity_counts": {...}},
+          "findings": [
+            {"title": "...", "severity": "critical"|"high"|...,
+             "source": "bench"|"intel"|<module>,
+             "category": "..." , "detail": {...}}
+          ],
+          "fuzz_targets": N
+        }
+
+    Severities arrive already lowercased from the writer; we
+    normalize anyway to match other parsers.
+    """
+    out: list[FindingRow] = []
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return out
+    if not isinstance(data, dict):
+        return out
+    binary = str(data.get("binary") or "")
+    for row in data.get("findings") or []:
+        if not isinstance(row, dict):
+            continue
+        out.append(FindingRow(
+            source_file=path.name, tool="rea-studio",
+            severity=str(row.get("severity") or "unknown").lower(),
+            name=str(row.get("title") or row.get("category")
+                       or "rea-studio-finding")[:200],
+            target=str(row.get("source") or binary or ""),
+        ))
+    return out
+
+
 def _parse_gw2_arsenal_json(path: Path) -> list[FindingRow]:
     """Parse gw2-arsenal output — kdairatchi's own shape.
 
@@ -398,13 +446,17 @@ def read(handle: str) -> FindingsReport:
 
         # rea-studio full-audit output (binary surface) — per-binary
         # JSON lives under <root>/rea-studio/<idx>-<safe>.json from
-        # bin_chain.sh. Count scanned files for operator feedback;
-        # a schema-aware parser can land later.
+        # bin_chain.sh. Schema verified against
+        # ~/reaStudio/rea_studio/cli/main.py:589-603.
+        rs_paths: list[Path] = []
+        rs_paths.extend(root.glob("rea-studio*.json"))
         rea_dir = root / "rea-studio"
         if rea_dir.is_dir():
+            rs_paths.extend(rea_dir.glob("*.json"))
+        for path in sorted(set(rs_paths)):
             bucket = _b("rea-studio")
-            for _ in rea_dir.glob("*.json"):
-                bucket.files_scanned += 1
+            bucket.files_scanned += 1
+            bucket.findings.extend(_parse_rea_studio_json(path))
 
     rep.buckets = sorted(buckets.values(), key=lambda b: b.tool)
     rep.total = sum(len(b.findings) for b in rep.buckets)

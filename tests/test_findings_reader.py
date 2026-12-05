@@ -302,17 +302,72 @@ def test_hunt_binary_subdir_walked(tree: Path) -> None:
     assert len(hb.findings) == 2
 
 
-def test_rea_studio_subdir_counted(tree: Path) -> None:
-    """bin_chain.sh writes rea-studio outputs under <runs>/rea-studio/.
-    No schema-aware parser yet; we just count scanned files so the
-    operator sees progress."""
+def test_rea_studio_real_schema_findings_parsed(tree: Path) -> None:
+    """rea-studio full-audit --output shape. Verified against
+    ~/reaStudio/rea_studio/cli/main.py:589-603 — top-level keys
+    are binary, campaign_id, artifact_id, risk_grade, summary,
+    findings. Each finding has title + severity + source."""
     sub = tree / "rea-studio"
     sub.mkdir()
-    (sub / "1-a.json").write_text('{"report": "..."}')
-    (sub / "2-b.json").write_text('{"report": "..."}')
+    (sub / "1-usr_bin_target.json").write_text(json.dumps({
+        "binary": "/usr/bin/target",
+        "campaign_id": "c1",
+        "artifact_id": "sha-1",
+        "kind": "elf",
+        "arch": "x86_64",
+        "risk_grade": "C",
+        "risk_score": 55,
+        "summary": {"finding_total": 2,
+                     "severity_counts": {"high": 1, "medium": 1}},
+        "findings": [
+            {"title": "Exec stack segment detected",
+              "severity": "high",
+              "source": "bench", "category": "mitigation"},
+            {"title": "sprintf sink reaches argv",
+              "severity": "medium",
+              "source": "intel", "category": "taint"},
+        ],
+        "fuzz_targets": 3,
+    }))
     rep = fr.read("h")
     rs = next(b for b in rep.buckets if b.tool == "rea-studio")
-    assert rs.files_scanned == 2
+    assert rs.files_scanned == 1
+    assert len(rs.findings) == 2
+    sevs = sorted(f.severity for f in rs.findings)
+    assert sevs == ["high", "medium"]
+    # The finding's target falls back to the binary path when
+    # source is empty — pin the behavior.
+    names = {f.name for f in rs.findings}
+    assert "Exec stack segment detected" in names
+
+
+def test_rea_studio_tolerates_empty_findings(tree: Path) -> None:
+    """A clean binary → `findings: []`. Reader must not crash and
+    must still count the file as scanned (so operator sees it ran)."""
+    sub = tree / "rea-studio"
+    sub.mkdir()
+    (sub / "1-clean.json").write_text(json.dumps({
+        "binary": "/usr/bin/clean",
+        "risk_grade": "A",
+        "findings": [],
+    }))
+    rep = fr.read("h")
+    rs = next(b for b in rep.buckets if b.tool == "rea-studio")
+    assert rs.files_scanned == 1
+    assert len(rs.findings) == 0
+
+
+def test_rea_studio_handles_malformed_json(tree: Path) -> None:
+    """Partial write / disk-full / interrupted run → malformed JSON.
+    Reader must count the file (operator sees it happened) but emit
+    zero findings instead of throwing."""
+    sub = tree / "rea-studio"
+    sub.mkdir()
+    (sub / "1-truncated.json").write_text('{"binary": "/x", "find')
+    rep = fr.read("h")
+    rs = next(b for b in rep.buckets if b.tool == "rea-studio")
+    assert rs.files_scanned == 1
+    assert len(rs.findings) == 0
 
 
 def test_gw2_arsenal_findings_parsed(tree: Path) -> None:

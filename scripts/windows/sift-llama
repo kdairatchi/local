@@ -22,7 +22,8 @@
 
 set -euo pipefail
 
-SCRIPT_DIR="${SIFT_LLAMA_SCRIPTS:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+_self="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || echo "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="${SIFT_LLAMA_SCRIPTS:-$(cd "$(dirname "$_self")" && pwd)}"
 PORT="${LLAMA_PORT:-8010}"
 
 say()  { printf "\033[36m[*]\033[0m %s\n" "$*"; }
@@ -113,6 +114,15 @@ case "$cmd" in
     status)
         if curl -sS --max-time 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
             ok "http://127.0.0.1:$PORT/health responding"
+            # Auto-load the key from the Windows secret file if unset —
+            # llama-server rejects /v1/chat/completions without it.
+            if [[ -z "${ARGUS_API_KEY:-}" ]]; then
+                key=$(read_key_from_windows || true)
+                if [[ -n "$key" ]]; then
+                    export ARGUS_API_KEY="$key"
+                fi
+            fi
+            export ARGUS_URL="http://127.0.0.1:$PORT/v1"
             exec "$SCRIPT_DIR/health-check.sh"
         else
             fail "http://127.0.0.1:$PORT/health not responding"

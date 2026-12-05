@@ -101,22 +101,28 @@ say "POST $BASE/v1/chat/completions (plain)"
 plain_resp=$(curl -sS --max-time 60 "${AUTH_HDR[@]}" \
     -H "Content-Type: application/json" \
     -d "$(cat <<EOF
-{"model":"$MODEL","messages":[{"role":"user","content":"say pong only"}],"max_tokens":16}
+{"model":"$MODEL","messages":[{"role":"user","content":"Reply with the single word: pong"}],"max_tokens":256}
 EOF
 )" \
     "$BASE/v1/chat/completions")
 
+# Thinking models put chain-of-thought in reasoning_content and the
+# final answer in content. Either one proves the server rendered a
+# turn — accept both so the probe doesn't fail on healthy models.
 plain_text=$(printf '%s' "$plain_resp" | python3 -I -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
-    print(d["choices"][0]["message"].get("content","").strip())
+    msg = d["choices"][0]["message"]
+    content = (msg.get("content") or "").strip()
+    reasoning = (msg.get("reasoning_content") or "").strip()
+    print(content or reasoning or "")
 except Exception as e:
     print(f"PARSE-ERR: {e}", file=sys.stderr)
     sys.exit(2)
 ')
 if [[ -z "$plain_text" ]]; then
-    fail "plain completion produced no content"
+    fail "plain completion produced no content or reasoning"
     echo "$plain_resp" | head -c 400 >&2; echo >&2
     exit 2
 fi
@@ -152,7 +158,7 @@ tool_req=$(cat <<'EOF'
     }
   ],
   "tool_choice": "auto",
-  "max_tokens": 128
+  "max_tokens": 1024
 }
 EOF
 )
@@ -163,23 +169,27 @@ tool_resp=$(curl -sS --max-time 60 "${AUTH_HDR[@]}" \
     -d "$tool_req" \
     "$BASE/v1/chat/completions")
 
-tool_call=$(printf '%s' "$tool_resp" | python3 -I -c '
-import json, sys
+tool_tmp=$(mktemp)
+trap 'rm -f "$tool_tmp" "${rt_tmp:-}"' EXIT
+printf '%s' "$tool_resp" > "$tool_tmp"
+tool_call=$(RESP="$tool_tmp" python3 -I <<'PYEOF'
+import json, os, sys
 try:
-    d = json.load(sys.stdin)
+    with open(os.environ["RESP"]) as f:
+        d = json.load(f)
     msg = d["choices"][0]["message"]
     tcs = msg.get("tool_calls") or []
     if not tcs:
-        # fall back: some servers put it in message.content as a dict/string
         print("NO_TOOL_CALLS")
         sys.exit(0)
     tc = tcs[0]
-    fn = tc.get("function",{})
-    print(f"{tc.get(\"id\",\"?\")}|{fn.get(\"name\",\"?\")}|{fn.get(\"arguments\",\"{}\")}")
+    fn = tc.get("function") or {}
+    print(f"{tc.get('id','?')}|{fn.get('name','?')}|{fn.get('arguments','{}')}")
 except Exception as e:
     print(f"PARSE-ERR: {e}", file=sys.stderr)
     sys.exit(2)
-')
+PYEOF
+)
 if [[ "$tool_call" == "NO_TOOL_CALLS" ]]; then
     fail "model did NOT emit structured tool_calls — text-that-resembles-a-call does not count"
     echo "$tool_resp" | head -c 600 >&2; echo >&2
@@ -213,7 +223,7 @@ req = {
     {"role": "tool", "tool_call_id": "$tc_id",
      "content": "{\"city\": \"Boston\", \"temperature_c\": 3, \"condition\": \"overcast\"}"}
   ],
-  "max_tokens": 64
+  "max_tokens": 512
 }
 print(json.dumps(req))
 EOF
@@ -228,7 +238,10 @@ final=$(printf '%s' "$rt_resp" | python3 -I -c '
 import json, sys
 try:
     d = json.load(sys.stdin)
-    print((d["choices"][0]["message"].get("content") or "").strip())
+    msg = d["choices"][0]["message"]
+    content = (msg.get("content") or "").strip()
+    reasoning = (msg.get("reasoning_content") or "").strip()
+    print(content or reasoning or "")
 except Exception as e:
     print(f"PARSE-ERR: {e}", file=sys.stderr)
     sys.exit(2)

@@ -6807,6 +6807,9 @@ def main() -> None:
     ap.add_argument("--journal-check", action="store_true",
                     help="scan the journal for malformed rows, schema-version mismatches, "
                          "and impossible timestamps. Exit 0 if clean, 1 if any issues.")
+    ap.add_argument("--doctor", action="store_true",
+                     help="headless /doctor — environment + backend check, "
+                     "then exit. No LLM backend required.")
     ap.add_argument("--mcp", action="store_true",
                     help="run the ten-tool MCP stdio server. Listens on stdin, "
                          "replies on stdout, and exits on EOF.")
@@ -6926,6 +6929,13 @@ def main() -> None:
     explicit_effort = args.effort or os.environ.get("ARGUS_EFFORT")
     if explicit_effort:
         agent.effort = explicit_effort
+
+    # Headless /doctor — runs the same diagnostic as the REPL command,
+    # then exits. No prompt loop, no session start. /doctor itself
+    # tolerates an unreachable backend (surfaces it as a FAIL row).
+    if args.doctor:
+        _handle_doctor(agent, console)
+        return
 
     sid = None
     if args.cont:

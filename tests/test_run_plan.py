@@ -103,6 +103,98 @@ def test_cli_mode_recon_uses_recon_chain_when_available(
     assert recon.argv[2] == "mapbox"
 
 
+def test_cli_mode_source_audit_uses_profile_subcommand(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """source-audit must call source_bounty_picker.py's `profile`
+    subcommand with the handle as positional — verified against
+    --help. Earlier versions used a nonexistent `pick --handle` form."""
+    fake_bb = tmp_path / "tools"
+    fake_bb.mkdir()
+    (fake_bb / "source_bounty_picker.py").write_text("")
+    monkeypatch.setattr(run_plan, "_bb_tools", lambda: fake_bb)
+
+    p = run_plan.build_plan("acme", "cli", ["source-audit"])
+    step = next(s for s in p.steps if "source-audit" in s.label)
+    assert step.argv[0] == "source_bounty_picker.py"
+    assert step.argv[1] == str(fake_bb / "source_bounty_picker.py")
+    assert step.argv[2] == "profile"
+    assert step.argv[3] == "acme"
+    # No stray --handle flag.
+    assert "--handle" not in step.argv
+
+
+def test_cli_mode_game_arsenal_uses_hunt_subcommand(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """game-arsenal must call gw2-arsenal's `hunt <label>` subcommand
+    — verified against --help. Earlier versions used a nonexistent
+    `run --target` form."""
+    fake_bb = tmp_path / "tools"
+    fake_bb.mkdir()
+    (fake_bb / "gw2-arsenal").write_text("")
+    monkeypatch.setattr(run_plan, "_bb_tools", lambda: fake_bb)
+
+    p = run_plan.build_plan("acme", "cli", ["game-arsenal"])
+    step = next(s for s in p.steps if "game-arsenal" in s.label)
+    assert step.argv[0] == "gw2-arsenal"
+    assert step.argv[1] == str(fake_bb / "gw2-arsenal")
+    assert step.argv[2] == "hunt"
+    assert step.argv[3] == "acme"
+    assert "--target" not in step.argv
+    assert "--output" not in step.argv
+
+
+def test_cli_mode_binary_full_uses_bin_chain_sh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """binary-full dispatches via bin_chain.sh, which loops
+    binaries.txt and runs rea-studio full-audit per binary."""
+    fake_bb = tmp_path / "tools"
+    fake_bb.mkdir()
+    (fake_bb / "bin_chain.sh").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(run_plan, "_bb_tools", lambda: fake_bb)
+    # Needs a binaries.txt for the phase to activate.
+    import os
+    handle = "acme-bintest-" + os.urandom(4).hex()
+    runs = Path(os.path.expanduser("~/.argus/runs")) / handle
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "binaries.txt").write_text("/tmp/fake.elf\n")
+    try:
+        p = run_plan.build_plan(handle, "cli", ["binary-full"])
+    finally:
+        import shutil; shutil.rmtree(runs, ignore_errors=True)
+    step = next(s for s in p.steps if "binary-full" in s.label)
+    assert step.argv[0] == "bin_chain.sh"
+    assert step.argv[1] == str(fake_bb / "bin_chain.sh")
+    assert step.argv[2] == handle
+    # Last positional selects which tool bin_chain.sh dispatches to.
+    assert step.argv[-1] == "rea-studio"
+
+
+def test_cli_mode_binary_fuzz_uses_hunt_binary_tool(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """binary-fuzz goes through bin_chain.sh with hunt-binary selected
+    (avoids the old --batch flag that hunt_binary.py doesn't have)."""
+    fake_bb = tmp_path / "tools"
+    fake_bb.mkdir()
+    (fake_bb / "bin_chain.sh").write_text("#!/bin/sh\n")
+    monkeypatch.setattr(run_plan, "_bb_tools", lambda: fake_bb)
+    import os
+    handle = "acme-fuzztest-" + os.urandom(4).hex()
+    runs = Path(os.path.expanduser("~/.argus/runs")) / handle
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "binaries.txt").write_text("/tmp/fake.elf\n")
+    try:
+        p = run_plan.build_plan(handle, "cli", ["binary-fuzz"])
+    finally:
+        import shutil; shutil.rmtree(runs, ignore_errors=True)
+    step = next(s for s in p.steps if "binary-fuzz" in s.label)
+    assert step.argv[-1] == "hunt-binary"
+    assert "--batch" not in step.argv
+
+
 def test_cli_mode_recon_falls_back_when_chain_missing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

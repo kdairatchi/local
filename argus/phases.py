@@ -292,20 +292,22 @@ PHASES: tuple[Phase, ...] = (
         name="binary-ingest",
         category="audit",
         summary="rea-studio ingest — fingerprint a shipped binary, "
-                "store it content-addressed. First step before "
-                "binary-analyze / binary-fuzz.",
+                "store it content-addressed. MANUAL: no sift runner "
+                "(rea-studio takes a positional path per invocation; "
+                "outputs a sha256 artifact id you then pass to analyze).",
         produces_findings=False,
-        related_commands=("rea-studio ingest",),
+        related_commands=("rea-studio ingest <path>",),
     ),
     Phase(
         name="binary-analyze",
         category="audit",
         summary="rea-studio analyze — static analysis against an "
-                "ingested artifact: mitigations, function diff, "
-                "crash-prone surface.",
+                "ingested artifact (sha256). MANUAL: no sift runner "
+                "(needs the sha256 from binary-ingest, which is "
+                "operator state, not something sift tracks).",
         produces_findings=True,
         vuln_classes=("rce", "lpe", "memory-corruption"),
-        related_commands=("rea-studio analyze", "rea-studio analysis"),
+        related_commands=("rea-studio analyze <sha256>",),
     ),
     Phase(
         name="binary-fuzz",

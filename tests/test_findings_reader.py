@@ -248,6 +248,73 @@ def test_hunt_binary_findings_parsed(tree: Path) -> None:
     assert any("SIGSEGV" in f.name for f in hb.findings)
 
 
+def test_hunt_binary_real_schema_top_findings(tree: Path) -> None:
+    """Real hunt_binary.py --output shape: top_findings (not findings).
+
+    Verified at hunt_binary.py:293-307 — stage_report produces
+    `{scan_summary, detection, critical_chains, top_findings}`, and
+    fuzzer crashes are already merged into top_findings by
+    stage_rank (check='fuzzer', severity='High').
+    """
+    (tree / "hunt_binary.json").write_text(json.dumps({
+        "scan_summary": {"total": 4},
+        "detection": {"platform": "windows"},
+        "critical_chains": 1,
+        "top_findings": [
+            {"title": "Chain: strcpy -> argv -> RCE (5 steps)",
+              "severity": "Critical",
+              "description": "Auto-chain reach confirmed.",
+              "check": "chain_analysis"},
+            {"title": "Fuzz crash: parse_header (SIGSEGV)",
+              "severity": "High",
+              "check": "fuzzer"},
+        ],
+    }))
+    rep = fr.read("h")
+    hb = next(b for b in rep.buckets if b.tool == "hunt_binary")
+    assert len(hb.findings) == 2
+    # Severity gets lowercased by the parser.
+    sevs = sorted(f.severity for f in hb.findings)
+    assert sevs == ["critical", "high"]
+    assert any("Fuzz crash" in f.name for f in hb.findings)
+
+
+def test_hunt_binary_subdir_walked(tree: Path) -> None:
+    """bin_chain.sh writes per-binary JSON under <runs>/hunt_binary/
+    as <idx>-<safe>.json. The reader must walk that subdir."""
+    sub = tree / "hunt_binary"
+    sub.mkdir()
+    (sub / "1-usr_bin_app.json").write_text(json.dumps({
+        "top_findings": [
+            {"title": "Taint sink in argv",
+              "severity": "High", "check": "static"},
+        ],
+    }))
+    (sub / "2-usr_bin_other.json").write_text(json.dumps({
+        "top_findings": [
+            {"title": "Nothing","severity": "low","check": "static"},
+        ],
+    }))
+    rep = fr.read("h")
+    hb = next(b for b in rep.buckets if b.tool == "hunt_binary")
+    # Two files scanned, two findings — one per binary.
+    assert hb.files_scanned == 2
+    assert len(hb.findings) == 2
+
+
+def test_rea_studio_subdir_counted(tree: Path) -> None:
+    """bin_chain.sh writes rea-studio outputs under <runs>/rea-studio/.
+    No schema-aware parser yet; we just count scanned files so the
+    operator sees progress."""
+    sub = tree / "rea-studio"
+    sub.mkdir()
+    (sub / "1-a.json").write_text('{"report": "..."}')
+    (sub / "2-b.json").write_text('{"report": "..."}')
+    rep = fr.read("h")
+    rs = next(b for b in rep.buckets if b.tool == "rea-studio")
+    assert rs.files_scanned == 2
+
+
 def test_gw2_arsenal_findings_parsed(tree: Path) -> None:
     (tree / "gw2-arsenal.json").write_text(json.dumps({
         "findings": [

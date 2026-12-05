@@ -207,11 +207,23 @@ def _parse_commix_log(path: Path) -> list[FindingRow]:
 def _parse_hunt_binary_json(path: Path) -> list[FindingRow]:
     """Parse hunt_binary.py output (--output <path>).
 
-    The schema is kdairatchi's own: a top-level dict with keys
-    `findings`, `crashes`, `chain`, `score`. Each findings row has
-    `title`, `severity`, `impact`, `binary`, `evidence`. We extract
-    findings + crashes (each crash → one FindingRow at severity
-    'high' until the operator triages).
+    Verified against hunt_binary.py:293-307 — the real schema is:
+
+        {
+          "scan_summary": {...},
+          "detection": {...},
+          "critical_chains": <int>,
+          "top_findings": [
+            {"title": ..., "severity": "Critical"|"High"|...,
+             "description": ..., "check": "chain_analysis"|"fuzzer"|...}
+          ]
+        }
+
+    Fuzzer crashes are already synthesized into top_findings
+    (check="fuzzer", severity="High") by stage_rank, so we don't
+    need a separate crashes[] pass. Older key names (`findings`,
+    `crashes`) are still accepted so snapshots pre-schema-fix read
+    correctly.
     """
     out: list[FindingRow] = []
     try:
@@ -220,7 +232,11 @@ def _parse_hunt_binary_json(path: Path) -> list[FindingRow]:
         return out
     if not isinstance(data, dict):
         return out
-    for row in data.get("findings") or []:
+    # Real schema first; legacy keys as backup.
+    rows = (data.get("top_findings")
+             or data.get("findings")
+             or [])
+    for row in rows:
         if not isinstance(row, dict):
             continue
         out.append(FindingRow(
@@ -230,6 +246,9 @@ def _parse_hunt_binary_json(path: Path) -> list[FindingRow]:
                        or "binary-finding"),
             target=str(row.get("binary") or row.get("path") or ""),
         ))
+    # Legacy crashes[] fallback — modern hunt_binary emits these
+    # inside top_findings with check="fuzzer", so this is only
+    # reached for older JSONs.
     for row in data.get("crashes") or []:
         if not isinstance(row, dict):
             continue
@@ -357,17 +376,35 @@ def read(handle: str) -> FindingsReport:
             bucket.files_scanned += 1
             bucket.findings.extend(_parse_semgrep_json(path))
 
-        # hunt_binary.py output (binary surface)
-        for path in sorted(root.glob("hunt_binary*.json")):
+        # hunt_binary.py output (binary surface).
+        # bin_chain.sh writes per-binary JSON under <root>/hunt_binary/
+        # as "<idx>-<safe>.json"; legacy direct <root>/hunt_binary.json
+        # still matches. Walk both.
+        hb_paths: list[Path] = []
+        hb_paths.extend(root.glob("hunt_binary*.json"))
+        hb_dir = root / "hunt_binary"
+        if hb_dir.is_dir():
+            hb_paths.extend(hb_dir.glob("*.json"))
+        for path in sorted(set(hb_paths)):
             bucket = _b("hunt_binary")
             bucket.files_scanned += 1
             bucket.findings.extend(_parse_hunt_binary_json(path))
 
-        # gw2-arsenal output (binary / game surface)
+        # gw2-arsenal output (binary / game surface).
         for path in sorted(root.glob("gw2-arsenal*.json")):
             bucket = _b("gw2-arsenal")
             bucket.files_scanned += 1
             bucket.findings.extend(_parse_gw2_arsenal_json(path))
+
+        # rea-studio full-audit output (binary surface) — per-binary
+        # JSON lives under <root>/rea-studio/<idx>-<safe>.json from
+        # bin_chain.sh. Count scanned files for operator feedback;
+        # a schema-aware parser can land later.
+        rea_dir = root / "rea-studio"
+        if rea_dir.is_dir():
+            bucket = _b("rea-studio")
+            for _ in rea_dir.glob("*.json"):
+                bucket.files_scanned += 1
 
     rep.buckets = sorted(buckets.values(), key=lambda b: b.tool)
     rep.total = sum(len(b.findings) for b in rep.buckets)

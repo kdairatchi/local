@@ -42,7 +42,8 @@ COMMANDS = {
     "finding": "record a finding and mirror it to the shared journal: /finding <severity> <vuln_class> <title>",
     "health": "one-screen status: backend + bbcli + journal reachability",
     "doctor": "full environment diagnostic: backend, bbcli, rscan, journal, cronlord, MCP, hooks, slash commands, workflows, skills",
-    "model": "list LM Studio models (lmstudio backend only) or hot-swap: /model <id>",
+    "model": "model info: /model (show pinned/active) · /model <id> (lmstudio hot-swap only; llama pins at launch)",
+    "backend": "swap between local backends mid-session: /backend (show) · /backend llama · /backend lmstudio. Preserves conversation history; refuses if the target isn't reachable.",
     "settings": "show the live config — backend, URL, mode, profile, effort, limits",
     "journal": "tail the shared v2 hunt journal: /journal [-n N] [--class vc] [--target t] [--brain|--argus] · /journal gc [--before Nd] [--keep N] [--dry-run] [--no-drop-garbage] · /journal check",
     "auto": "autonomous hunt pilot: /auto <handle> [...] · /auto status · /auto stop · /auto resume [handle] (replays crashed phases) · /auto retro <handle> · /auto report <handle> [--out path] · /auto config <handle>",
@@ -154,7 +155,7 @@ COMMAND_SECTIONS: list[tuple[str, list[str], str]] = [
      ["lab"],
      "Discover, inspect, launch, or stop local lab environments."),
     ("Both modes · settings",
-     ["mode", "model", "settings", "profile", "effort"],
+     ["mode", "model", "backend", "settings", "profile", "effort"],
      "Flip between modes, swap model / profile, see live config."),
     ("AI mode only",
      ["compact", "context", "reasoning", "skills", "memory", "findings", "report"],
@@ -5856,14 +5857,105 @@ def _health_check(agent: Agent, console: Console) -> None:
     console.print(Padding(t, (0, 0, 0, 2)))
 
 
+def _handle_backend(agent: Agent, arg: str, console: Console) -> None:
+    """/backend                       — show the active backend
+    /backend llama|lmstudio       — hot-swap to the other backend
+
+    Rebuilds agent.client in place. If the target is unreachable,
+    keeps the current client and reports the probe error — never
+    leaves the session with a dead client.
+
+    Session continuity: swapping backend does NOT reset conversation
+    history, skills, or profile. It only changes which server
+    actually generates the next turn. Model-specific capabilities
+    (ctx size, tool-use fidelity) will differ — use /doctor to see.
+    """
+    from argus.client import LlamaClient, LMStudioClient
+    from argus.config import BACKENDS, DEFAULT_URLS
+
+    arg = arg.strip()
+    current = agent.cfg.backend
+    if not arg:
+        other = "lmstudio" if current == "llama" else "llama"
+        console.print(f"  [ok]active[/]   [accent]{current}[/] "
+                       f"[muted]· {agent.cfg.server_url}[/]")
+        console.print(f"  [muted]switch:  [accent]/backend {other}[/]")
+        return
+
+    want = arg.lower()
+    if want not in BACKENDS:
+        console.print(f"  [err]unknown backend: {arg!r}[/] "
+                       f"[muted](known: {', '.join(BACKENDS)})[/]")
+        return
+    if want == current:
+        console.print(f"  [muted]already on[/] [accent]{current}[/]")
+        return
+
+    # Build the candidate client with the same credentials pattern
+    # argus' main() uses: default URL for the target backend, same
+    # api key from env/cfg.
+    import os
+    url = os.environ.get("ARGUS_URL") if want == current else DEFAULT_URLS[want]
+    if not url:
+        url = DEFAULT_URLS[want]
+    api_key = os.environ.get("ARGUS_API_KEY") or agent.cfg.api_key
+
+    if want == "llama":
+        new_client = LlamaClient(url)
+    else:
+        new_client = LMStudioClient(url, api_key=api_key)
+
+    # Probe before committing.
+    if not new_client.health():
+        console.print(f"  [err]{want} not reachable at {url}[/]")
+        if want == "llama":
+            console.print(f"  [muted]Start it with [accent]sift-llama up[/]"
+                           "[muted] (or launch llama-server.exe on Windows).[/]")
+        else:
+            console.print("  [muted]Open LM Studio and load a model.[/]")
+        console.print(f"  [muted]Staying on [accent]{current}[/] "
+                       f"[muted]at [accent]{agent.cfg.server_url}[/][/]")
+        return
+
+    # Swap.
+    agent.client = new_client
+    agent.cfg.backend = want
+    agent.cfg.server_url = url
+    console.print(f"  [ok]switched to[/] [accent]{want}[/] "
+                   f"[muted]· {url}[/]")
+    console.print(f"  [muted]Session history preserved. "
+                   "Env var [accent]ARGUS_BACKEND[/] [muted]in "
+                   "~/.zshrc still pins the DEFAULT at startup.[/]")
+
+
 def _handle_model(agent: Agent, arg: str, console: Console) -> None:
     """List loaded LM Studio models, or hot-swap to one by id.
-    No-op on the llama backend (one model is baked into the server)."""
-    from argus.client import LMStudioClient
+    On llama-server, show the single pinned model (hot-swap is a
+    server restart on that backend — see `sift-llama up`)."""
+    from argus.client import LMStudioClient, LlamaClient
     client = agent.client
-    if not isinstance(client, LMStudioClient):
-        console.print("  [muted]/model is only for the lmstudio backend; "
-                      "llama-server pins one model at startup.[/]")
+    if isinstance(client, LlamaClient):
+        try:
+            # /v1/models returns the alias llama-server was started with
+            import httpx
+            r = httpx.get(f"{agent.cfg.server_url.rstrip('/')}/models",
+                           timeout=5.0)
+            data = r.json().get("data") or []
+            model_name = data[0].get("id") if data else "?"
+        except Exception as e:
+            model_name = f"? ({type(e).__name__})"
+        if arg:
+            console.print(f"  [muted]llama-server pins one model per "
+                           "launch — can't hot-swap. Current: "
+                           f"[accent]{model_name}[/][/]")
+            console.print(f"  [muted]To change: stop + relaunch with "
+                           f"[accent]sift-llama up[/] [muted]and a "
+                           "different `-Model` in [/][accent]start.ps1[/][muted].[/]")
+        else:
+            console.print(f"  [ok]backend[/] [muted]llama · "
+                           f"{agent.cfg.server_url}[/]")
+            console.print(f"  [ok]model[/]   [accent]{model_name}[/] "
+                           "[muted](pinned at startup)[/]")
         return
     if not arg:
         try:
@@ -6367,6 +6459,8 @@ def handle_command(line: str, agent: Agent, ui: TerminalUI, console: Console) ->
         _handle_doctor(agent, console)
     elif cmd == "model":
         _handle_model(agent, arg, console)
+    elif cmd == "backend":
+        _handle_backend(agent, arg, console)
     elif cmd == "settings":
         _show_settings(agent, console)
     elif cmd == "journal":

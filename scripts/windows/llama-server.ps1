@@ -1,32 +1,36 @@
 # llama-server.ps1 — Windows-native launcher for llama-server.exe,
-# feeds sift's existing LlamaServerClient (argus/client.py).
+# tuned to kdairatchi's verified working command.
+#
+# The flag set below matches the Dec 2026 session that printed
+# "listening on http://127.0.0.1:8010" with the HauhauCS Qwen3.5-9B
+# model. Default host is 127.0.0.1 — WSL2 mirrored mode (the current
+# default) reaches it, and we don't expose llama-server on LAN. Pass
+# -LanBind for the rare case where another machine on the LAN needs
+# to talk to this server.
 #
 # Usage:
-#   .\llama-server.ps1 -Model C:\models\qwen2.5-coder-32b.Q4_K_M.gguf
-#   .\llama-server.ps1 -Model ... -Port 8010 -GpuLayers 25 -CtxSize 4096
-#   .\llama-server.ps1 -Model ... -ApiKey (cat .\api-key.txt)
+#   .\llama-server.ps1 -Model "<path>.gguf"
+#   .\llama-server.ps1 -Model "<path>.gguf" -ApiKeyFile C:\AI\llama\secrets\api-keys.txt
+#   .\llama-server.ps1 -Model "<path>.gguf" -LanBind   # bind 0.0.0.0
 #
-# The script:
-#   - Discovers llama-server.exe (LLAMA_SERVER env var -> PATH -> known
-#     install paths)
-#   - Validates the model + binary exist
-#   - Checks the port is free
-#   - Starts llama-server with Jinja chat templates + API-key auth
-#   - Prints a one-line summary (never the API key)
-#
-# Does NOT: download models, pick ports arbitrarily, modify system config.
+# Does NOT: download models, pick ports arbitrarily, generate API keys
+# (use start.ps1 for the bootstrap flow).
 
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true)]
     [string]$Model,
 
-    [string]$LlamaServer = "",
-    [int]$Port = 8010,
-    [int]$GpuLayers = 25,
-    [int]$CtxSize = 4096,
-    [string]$Host = "0.0.0.0",
-    [string]$ApiKey = "",
+    [string]$LlamaServer  = "",
+    [int]$Port            = 8010,
+    [int]$GpuLayers       = 99,
+    [int]$CtxSize         = 4096,
+    [int]$Parallel        = 1,
+    [string]$FlashAttn    = "auto",
+    [string]$Alias        = "",
+    [string]$ServerHost   = "127.0.0.1",
+    [switch]$LanBind,
+    [string]$ApiKeyFile   = "",
     [string]$SlotSavePath = "",
     [switch]$Foreground
 )
@@ -42,6 +46,7 @@ function Resolve-LlamaServer {
     $onPath = Get-Command llama-server.exe -ErrorAction SilentlyContinue
     if ($onPath) { return $onPath.Source }
     $candidates = @(
+        "C:\AI\llama\runtime\llama-server.exe",        # kdairatchi's layout
         "$env:USERPROFILE\llama.cpp\build\bin\Release\llama-server.exe",
         "$env:USERPROFILE\llama.cpp\build\bin\llama-server.exe",
         "$env:ProgramFiles\llama.cpp\llama-server.exe",
@@ -53,9 +58,7 @@ function Resolve-LlamaServer {
 
 function Assert-File {
     param([string]$Path, [string]$Label)
-    if (-not (Test-Path $Path)) {
-        throw "$Label not found: $Path"
-    }
+    if (-not (Test-Path $Path)) { throw "$Label not found: $Path" }
 }
 
 function Assert-PortFree {
@@ -72,42 +75,58 @@ function Assert-PortFree {
 $llamaBin = Resolve-LlamaServer -Explicit $LlamaServer
 Assert-File -Path $llamaBin -Label "llama-server.exe"
 Assert-File -Path $Model    -Label "Model"
+if ($ApiKeyFile) { Assert-File -Path $ApiKeyFile -Label "API key file" }
 Assert-PortFree -Port $Port
 
+if ($LanBind) { $ServerHost = "0.0.0.0" }
+
 $modelName = [System.IO.Path]::GetFileName($Model)
-$keyShape  = if ($ApiKey) { "set ({0} chars)" -f $ApiKey.Length } else { "none" }
+$keyShape  = if ($ApiKeyFile) { "file ($ApiKeyFile)" } else { "none" }
 
 Write-Host "[*] llama-server    : $llamaBin"
 Write-Host "[*] Model           : $modelName"
-Write-Host "[*] Port            : $Port"
+Write-Host "[*] Host : Port     : $ServerHost : $Port"
+if ($ServerHost -eq "0.0.0.0") {
+    Write-Host "[!] Bound to 0.0.0.0 — llama-server is reachable from the LAN." -ForegroundColor Yellow
+    Write-Host "[!] Remove -LanBind if only WSL on this host needs to connect." -ForegroundColor Yellow
+}
 Write-Host "[*] GPU layers      : $GpuLayers"
 Write-Host "[*] Context         : $CtxSize"
+Write-Host "[*] Parallel slots  : $Parallel"
+Write-Host "[*] Flash attention : $FlashAttn"
+if ($Alias) { Write-Host "[*] Alias           : $Alias" }
 Write-Host "[*] API key         : $keyShape"
-Write-Host "[*] Chat template   : jinja (built-in from GGUF)"
+Write-Host "[*] Chat template   : jinja (from GGUF)"
 if ($SlotSavePath) { Write-Host "[*] Slot save path  : $SlotSavePath" }
 Write-Host ""
 
 # --- Compose argv --------------------------------------------------------
 #
-# Flags used (verified against llama-server --help, commit b3400+):
-#   --model, --port, --host, --n-gpu-layers, --ctx-size
-#   --jinja                  (use GGUF's chat_template)
-#   --api-key <k>            (bearer-token auth)
-#   --slot-save-path <dir>   (enables /slots save/restore)
-#
-# NOT used (older/experimental, skip until confirmed):
-#   --parallel, --cont-batching (varies by build)
-#   --mlock (needs admin, skip)
+# Flags match the verified working run:
+#   --model, --host, --port
+#   --gpu-layers 99       (full GPU offload; the Qwen3.5-9B fits in 16GB)
+#   --ctx-size 4096
+#   --parallel 1          (single-slot — matches the proven setup)
+#   --jinja               (embed GGUF chat_template)
+#   --api-key-file <f>    (bearer auth, never printed)
+#   --flash-attn auto     (new in recent builds; graceful on older)
+#   --no-mmproj           (skip multimodal projector when absent)
+#   --alias <name>        (what /v1/models returns)
+#   --slot-save-path <d>  (enables /slots save/restore for KV persistence)
 
 $argv = @(
     "--model", $Model,
-    "--host", $Host,
+    "--host", $ServerHost,
     "--port", $Port,
-    "--n-gpu-layers", $GpuLayers,
+    "--gpu-layers", $GpuLayers,
     "--ctx-size", $CtxSize,
-    "--jinja"
+    "--parallel", $Parallel,
+    "--jinja",
+    "--flash-attn", $FlashAttn,
+    "--no-mmproj"
 )
-if ($ApiKey) { $argv += @("--api-key", $ApiKey) }
+if ($Alias)      { $argv += @("--alias", $Alias) }
+if ($ApiKeyFile) { $argv += @("--api-key-file", $ApiKeyFile) }
 if ($SlotSavePath) {
     if (-not (Test-Path $SlotSavePath)) { New-Item -ItemType Directory -Path $SlotSavePath | Out-Null }
     $argv += @("--slot-save-path", $SlotSavePath)
@@ -118,5 +137,5 @@ if ($Foreground) {
     & $llamaBin @argv
 } else {
     Start-Process -FilePath $llamaBin -ArgumentList $argv -NoNewWindow
-    Write-Host ("[*] Launched in background. Health: curl http://{0}:{1}/health" -f $Host, $Port)
+    Write-Host ("[*] Launched. Probe: curl http://{0}:{1}/health" -f $ServerHost, $Port)
 }

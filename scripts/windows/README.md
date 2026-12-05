@@ -19,7 +19,9 @@ directory just provides the launcher and plumbing.
 
 | File | What it does |
 |---|---|
-| `llama-server.ps1` | Windows PowerShell launcher for `llama-server.exe` |
+| `start.ps1` | **One-shot bootstrap**: secret dir + ACL'd key + launch |
+| `llama-server.ps1` | Direct launcher for `llama-server.exe` (lower level) |
+| `sift-llama` | **WSL-side one-liner**: `sift-llama up` / `down` / `status` |
 | `health-check.sh` | WSL-side reachability + real tool-calling probe |
 | `benchmark.sh` | LM Studio vs llama.cpp on same model, same prompt |
 | `README.md` | This file |
@@ -55,46 +57,69 @@ export LMSTUDIO_MODEL="qwen3.8-27b-..."
 
 Windows host IP (WSL NAT gateway): `172.31.160.1`.
 
-## Activation (3 commands, zero source changes)
+## Activation — three paths from easiest to most explicit
 
-### 1. On Windows (PowerShell)
+### Easiest: `sift-llama up` from WSL (one command)
+
+```bash
+~/local/scripts/windows/sift-llama up
+```
+
+Does the whole flow from WSL:
+1. Invokes `start.ps1` on Windows via `powershell.exe` interop
+2. `start.ps1` ensures `C:\AI\llama\secrets\` exists with current-user +
+   SYSTEM ACL, generates a 32-byte hex key at `api-keys.txt` if absent,
+   locks it read-only
+3. `start.ps1` launches `llama-server.exe` with the verified flag set
+4. Polls `http://127.0.0.1:8010/health` for up to 60s
+5. Reads the API key back from `/mnt/c/AI/llama/secrets/api-keys.txt`
+6. Runs `health-check.sh` to verify tool-calling round trip works
+7. Prints the three export lines to add to `~/.zshrc`
+
+Subcommands: `up [--new-key]` · `down` · `status` · `logs`.
+
+### Middle: `start.ps1` directly on Windows
 
 ```powershell
-cd \path\to\sift\scripts\windows
-.\llama-server.ps1 -Model C:\models\qwen2.5-coder-32b.Q4_K_M.gguf `
-                    -Port 8010 -GpuLayers 25 -CtxSize 4096 `
-                    -ApiKey (cat .\api-key.txt)
+cd C:\path\to\sift\scripts\windows
+.\start.ps1                           # defaults to kdairatchi's layout
+.\start.ps1 -Model "C:\models\x.gguf"
+.\start.ps1 -NewKey                   # rotate the API key
 ```
 
-Launcher validates the binary, model, and port before starting; refuses
-to print the API key. Flags set:
-- `--jinja` — use the model's embedded chat template
-- `--api-key` — bearer-token auth
-- `--n-gpu-layers 25 --ctx-size 4096` — benchmark baseline
+The one-shot bootstrap: secret dir + ACL'd key + launcher invocation.
+Idempotent — re-running without `-NewKey` reuses the existing key.
 
-### 2. In WSL (bash/zsh)
+### Lowest: `llama-server.ps1` alone (direct launcher, no key management)
 
-```bash
-~/local/scripts/windows/health-check.sh
+```powershell
+.\llama-server.ps1 -Model "<path>.gguf" `
+                    -ApiKeyFile C:\AI\llama\secrets\api-keys.txt
 ```
 
-Probes `localhost:8010` (mirrored-mode WSL), `host.docker.internal:8010`,
-then the WSL default gateway. Runs a plain chat completion, a real
-`tools[]` function-call request (asserts `tool_calls[]` is present in
-the structured response, not just text that resembles one), and a
-tool-result round trip. Prints the working `ARGUS_URL` on success.
+Verified-working flags (matches kdairatchi's Dec 2026 session that
+booted the HauhauCS Qwen3.5-9B):
+- `--host 127.0.0.1` (WSL mirrored mode reaches this; no LAN exposure)
+- `--gpu-layers 99 --ctx-size 4096 --parallel 1`
+- `--jinja --flash-attn auto --no-mmproj`
+- `--api-key-file <path>` (never prints the key)
+- `--alias qwen35-9b` (what `/v1/models` returns)
 
-### 3. In `~/.zshrc` (manual — script never writes shell dotfiles)
+Pass `-LanBind` only if another machine on the LAN needs access.
+
+### Add to `~/.zshrc` (manual)
+
+The health-check prints these lines on success — paste them in:
 
 ```bash
-# Add — do not replace LMSTUDIO_* lines; both backends stay available
+# Both backends stay available; sift picks by ARGUS_BACKEND.
 export ARGUS_BACKEND=llama
-export ARGUS_URL=http://172.31.160.1:8010/v1
-export ARGUS_API_KEY="<same-token-you-passed-to-llama-server>"
+export ARGUS_URL=http://127.0.0.1:8010/v1
+export ARGUS_API_KEY="$(cat /mnt/c/AI/llama/secrets/api-keys.txt | tr -d '\r\n')"
 
-# Optional: point reaStudio at llama-server too (same env var name,
-# different URL). Comment out LMSTUDIO_URL line and replace:
-# export LMSTUDIO_URL=http://172.31.160.1:8010/v1
+# Optional: point reaStudio at llama-server too.
+# (Comment out the existing LMSTUDIO_URL=172.31.160.1:1234 line.)
+# export LMSTUDIO_URL=http://127.0.0.1:8010/v1
 ```
 
 ## Benchmark

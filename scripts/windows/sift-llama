@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+# sift-llama — WSL-side one-liner to bring up (and probe) llama-server on Windows.
+#
+# Flow:
+#   1. SSH not needed — invokes the Windows PowerShell via powershell.exe,
+#      which is on PATH inside WSL by default, to run start.ps1.
+#   2. Polls /health until the server answers (max 60s).
+#   3. Runs the health-check.sh probe (plain completion + real tool-calls).
+#   4. Prints the three export lines to paste into ~/.zshrc.
+#
+# Usage:
+#   sift-llama up                    # bootstrap + launch + probe
+#   sift-llama up --new-key          # rotate the API key first
+#   sift-llama down                  # stop the Windows llama-server process
+#   sift-llama status                # just probe, don't launch
+#   sift-llama logs                  # tail Windows-side logs if the launcher wrote any
+#
+# Env:
+#   SIFT_LLAMA_SCRIPTS — directory holding start.ps1 (default: this script's dir)
+#   ARGUS_URL / ARGUS_API_KEY — forwarded to health-check.sh
+#   LLAMA_PORT — override 8010
+
+set -euo pipefail
+
+SCRIPT_DIR="${SIFT_LLAMA_SCRIPTS:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+PORT="${LLAMA_PORT:-8010}"
+
+say()  { printf "\033[36m[*]\033[0m %s\n" "$*"; }
+ok()   { printf "\033[32m[+]\033[0m %s\n" "$*"; }
+fail() { printf "\033[31m[-]\033[0m %s\n" "$*" >&2; }
+
+cmd="${1:-up}"
+shift || true
+
+have_ps() { command -v powershell.exe >/dev/null 2>&1 || command -v pwsh.exe >/dev/null 2>&1; }
+
+ps_exec() {
+    if command -v pwsh.exe >/dev/null 2>&1; then
+        pwsh.exe -NoProfile -ExecutionPolicy Bypass "$@"
+    else
+        powershell.exe -NoProfile -ExecutionPolicy Bypass "$@"
+    fi
+}
+
+wsl_to_windows_path() {
+    # /mnt/c/foo -> C:\foo ; otherwise pass through (already Windows-style).
+    local p="$1"
+    if [[ "$p" == /mnt/* ]]; then
+        local drive="${p:5:1}"
+        local rest="${p:6}"
+        echo "${drive^^}:${rest//\//\\}"
+    else
+        echo "$p"
+    fi
+}
+
+wait_healthy() {
+    local url="$1" timeout=60 elapsed=0
+    say "waiting for $url (max ${timeout}s)"
+    while (( elapsed < timeout )); do
+        if curl -sS -o /dev/null --max-time 2 "$url" 2>/dev/null; then
+            ok "server up after ${elapsed}s"
+            return 0
+        fi
+        sleep 2; elapsed=$(( elapsed + 2 ))
+    done
+    fail "server did not come up within ${timeout}s"
+    return 1
+}
+
+read_key_from_windows() {
+    # Pull the API key file contents from Windows so sift can authenticate.
+    # We never echo it — only use it to set ARGUS_API_KEY in a subshell.
+    local keyfile='C:\AI\llama\secrets\api-keys.txt'
+    ps_exec -Command "Get-Content -Raw '$keyfile'" 2>/dev/null | tr -d '\r\n'
+}
+
+case "$cmd" in
+    up)
+        have_ps || { fail "powershell.exe not on PATH — install Windows interop"; exit 1; }
+        start_ps=$(wsl_to_windows_path "$SCRIPT_DIR/start.ps1")
+        say "starting Windows llama-server via $start_ps"
+        say "args forwarded: $*"
+        # Spawn asynchronously; the launcher does its own port-free check.
+        ps_exec -File "$start_ps" "$@" &
+        if wait_healthy "http://127.0.0.1:$PORT/health"; then
+            key=$(read_key_from_windows || true)
+            if [[ -n "$key" ]]; then
+                export ARGUS_URL="http://127.0.0.1:$PORT/v1"
+                export ARGUS_API_KEY="$key"
+                export ARGUS_BACKEND="llama"
+                say "running sift health probe"
+                "$SCRIPT_DIR/health-check.sh" || true
+                echo
+                ok "llama-server up. Add to ~/.zshrc:"
+                echo "    export ARGUS_BACKEND=llama"
+                echo "    export ARGUS_URL=http://127.0.0.1:$PORT/v1"
+                echo "    export ARGUS_API_KEY=\"\$(cat /mnt/c/AI/llama/secrets/api-keys.txt | tr -d '\\r\\n')\""
+            else
+                fail "could not read API key from Windows (check /mnt/c/AI/llama/secrets/api-keys.txt)"
+                exit 2
+            fi
+        else
+            exit 3
+        fi
+        ;;
+    down)
+        have_ps || { fail "powershell.exe not on PATH"; exit 1; }
+        say "stopping Windows llama-server (all llama-server.exe instances)"
+        ps_exec -Command "Get-Process llama-server -ErrorAction SilentlyContinue | Stop-Process -Force" \
+            && ok "stopped" || fail "no llama-server.exe running or Stop-Process failed"
+        ;;
+    status)
+        if curl -sS --max-time 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1; then
+            ok "http://127.0.0.1:$PORT/health responding"
+            exec "$SCRIPT_DIR/health-check.sh"
+        else
+            fail "http://127.0.0.1:$PORT/health not responding"
+            exit 1
+        fi
+        ;;
+    logs)
+        say "Windows llama-server does not persist logs by default — rerun with"
+        say "start.ps1 -Foreground in a Windows terminal to tail live output."
+        ;;
+    *)
+        cat <<'HELP'
+Usage: sift-llama <up|down|status|logs> [flags...]
+
+  up [--new-key] [--port N]   launch Windows llama-server + run sift probe
+  down                        kill llama-server.exe instances on Windows
+  status                      probe without launching
+  logs                        print how to get live logs
+
+Env:
+  LLAMA_PORT          default 8010
+  SIFT_LLAMA_SCRIPTS  override the scripts/ directory
+HELP
+        ;;
+esac

@@ -40,15 +40,15 @@ if [[ -n "${ARGUS_URL:-}" ]]; then
     say "explicit: $base"
 fi
 
-# WSL mirrored-mode networking: Windows services appear on localhost.
-# Mirrored mode is advertised when /mnt/wslg exists AND /proc/sys/kernel/osrelease
-# contains "microsoft" AND the host route points at 127.0.0.1 — simpler: probe.
+# WSL2 mirrored mode (current default on Windows 11) maps Windows'
+# 127.0.0.1 into WSL's localhost, so this is the primary path.
+CANDIDATES+=("http://127.0.0.1:$PORT")
 CANDIDATES+=("http://localhost:$PORT")
 
-# host.docker.internal is resolvable if Docker Desktop provisioned it.
+# host.docker.internal is resolvable when Docker Desktop provisioned it.
 CANDIDATES+=("http://host.docker.internal:$PORT")
 
-# WSL NAT default gateway → Windows host.
+# NAT-mode fallback: WSL default gateway → Windows host.
 if gw=$(ip route 2>/dev/null | awk '/^default/ {print $3; exit}') && [[ -n "$gw" ]]; then
     CANDIDATES+=("http://$gw:$PORT")
 fi

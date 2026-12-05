@@ -35,6 +35,9 @@ from pathlib import Path
 # now lives under ~/.argus/runs/.
 TARGETS_ROOT = Path.home() / "claude-bug-bounty" / "targets"
 SIFT_RUNS_ROOT = Path.home() / ".argus" / "runs"
+# source_bounty_picker.py profile <handle> --json writes its
+# attack-plan cache here. Shape: <platform>_<handle>.json.
+SOURCE_PROFILE_CACHE = Path.home() / ".claude-bug-bounty" / "source-bounty-cache"
 
 
 @dataclass(frozen=True)
@@ -372,8 +375,6 @@ def read(handle: str) -> FindingsReport:
     bbcli_root = TARGETS_ROOT / handle / "findings"
     rep = FindingsReport(handle=handle, findings_root=sift_root)
     roots = [r for r in (sift_root, bbcli_root) if r.is_dir()]
-    if not roots:
-        return rep
 
     buckets: dict[str, ToolBucket] = {}
     def _b(tool: str) -> ToolBucket:
@@ -457,6 +458,17 @@ def read(handle: str) -> FindingsReport:
             bucket = _b("rea-studio")
             bucket.files_scanned += 1
             bucket.findings.extend(_parse_rea_studio_json(path))
+
+    # source_bounty_picker profile cache — pre-hunt attack plan for
+    # this handle. We don't invent findings from it (past_findings
+    # are DISCLOSED prior-art, not new sift results); we count the
+    # cache file as scanned so the operator sees the profile was
+    # pulled. The cache path is handle-indexed, not under a root we
+    # walk above — check it separately.
+    if SOURCE_PROFILE_CACHE.is_dir():
+        for path in SOURCE_PROFILE_CACHE.glob(f"*_{handle}.json"):
+            bucket = _b("source-profile")
+            bucket.files_scanned += 1
 
     rep.buckets = sorted(buckets.values(), key=lambda b: b.tool)
     rep.total = sum(len(b.findings) for b in rep.buckets)

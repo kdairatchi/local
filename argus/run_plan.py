@@ -319,11 +319,14 @@ def _resolve_cli_runner(phase: str, handle: str) -> list[str] | None:
     # -- source-audit: kdairatchi's source_bounty_picker -------------
     # Verified against --help: the per-program attack-plan subcommand
     # is `profile <handle>` (positional), not `pick --handle <h>`.
+    # --json added upstream in bbcli commit 2026-12-05 — emit the
+    # profile dict to stdout so findings_reader can parse it; cache
+    # file is still written under ~/.bb/cache/.
     if phase == "source-audit":
         picker = bb / "source_bounty_picker.py"
         if picker.is_file():
             return ["source_bounty_picker.py",
-                     str(picker), "profile", handle]
+                     str(picker), "profile", handle, "--json"]
 
     # ---------------------- binary surface ----------------------------
     # rea-studio and hunt_binary.py both take ONE path at a time

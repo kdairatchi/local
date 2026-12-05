@@ -357,6 +357,65 @@ def test_rea_studio_tolerates_empty_findings(tree: Path) -> None:
     assert len(rs.findings) == 0
 
 
+def test_source_profile_cache_counted_without_fake_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """source_bounty_picker.py profile --json writes a cache file
+    under ~/.claude-bug-bounty/source-bounty-cache/. The reader
+    must count it as scanned (so operator knows the profile ran)
+    but MUST NOT invent FindingRows from past_findings — those are
+    DISCLOSED prior-art, not new sift results. Counting them as
+    findings would create fake severity totals."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "bugcrowd_target-a.json").write_text(json.dumps({
+        "handle": "target-a",
+        "platform": "bugcrowd",
+        "past_findings": [
+            {"title": "stored xss on /profile",
+              "severity": "High",
+              "vuln_class": "xss"},
+            {"title": "ssrf on /callback",
+              "severity": "Critical",
+              "vuln_class": "ssrf"},
+        ],
+        "vuln_classes": ["xss", "ssrf"],
+    }))
+    monkeypatch.setattr(fr, "SOURCE_PROFILE_CACHE", cache)
+
+    runs = tmp_path / "runs" / "target-a"
+    runs.mkdir(parents=True)
+    monkeypatch.setattr(fr, "SIFT_RUNS_ROOT", tmp_path / "runs")
+
+    rep = fr.read("target-a")
+    sp = next(b for b in rep.buckets if b.tool == "source-profile")
+    assert sp.files_scanned == 1
+    assert len(sp.findings) == 0, (
+        "past_findings must NOT become FindingRows — they are "
+        "disclosed prior-art, not sift results")
+    # Severity totals must be empty (no fake 'Critical' showing up).
+    assert rep.by_severity == {}
+
+
+def test_source_profile_cache_other_handles_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the active handle's profile cache counts. A profile
+    for a different target that happens to sit in the same cache
+    dir must not inflate this target's scanned count."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "h1_other-target.json").write_text("{}")
+    (cache / "bugcrowd_target-a.json").write_text("{}")
+    monkeypatch.setattr(fr, "SOURCE_PROFILE_CACHE", cache)
+    monkeypatch.setattr(fr, "SIFT_RUNS_ROOT", tmp_path / "runs")
+
+    rep = fr.read("target-a")
+    sp = next((b for b in rep.buckets if b.tool == "source-profile"), None)
+    assert sp is not None
+    assert sp.files_scanned == 1  # only target-a's, not other-target's
+
+
 def test_rea_studio_handles_malformed_json(tree: Path) -> None:
     """Partial write / disk-full / interrupted run → malformed JSON.
     Reader must count the file (operator sees it happened) but emit
